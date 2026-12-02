@@ -496,7 +496,7 @@ def test_reconcile_importer_fails_when_stale_detach_remains_live(monkeypatch):
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(remote_usb, "_run", fake_run)
-    state = {"attached": {"172.16.4.20/1-2": 1}}
+    state = {"attached": {}}
 
     with pytest.raises(RuntimeError, match="stale imports still attached"):
         remote_usb._reconcile_importer(
@@ -549,7 +549,7 @@ def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypa
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(remote_usb, "_run", fake_run)
-    state = {"attached": {"172.16.4.20/1-2": 1}}
+    state = {"attached": {}}
 
     with pytest.raises(RuntimeError, match="usbip port returned 1"):
         remote_usb._reconcile_importer(
@@ -580,7 +580,7 @@ def test_reconcile_importer_preserves_state_on_source_discovery_cleanup_failure(
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(remote_usb, "_run", fake_run)
-    state = {"attached": {"172.16.4.20/1-2": 1}}
+    state = {"attached": {}}
 
     with pytest.raises(RuntimeError, match="usbip port returned 1"):
         remote_usb._reconcile_importer(
