@@ -45,6 +45,7 @@ logger = logging.getLogger("ProxmoxSpoke")
 
 def _filter_stale_remote_usb_config(current: dict, incoming: dict) -> dict:
     """Drop unversioned or stale USB state without losing unrelated config."""
+    # Validate the incoming config and inspect the saved revision.
     if not isinstance(incoming, dict):
         raise ValueError("Agent config must be an object")
     current_revision = current.get("remote_usb_revision")
@@ -53,10 +54,12 @@ def _filter_stale_remote_usb_config(current: dict, incoming: dict) -> dict:
         and not isinstance(current_revision, bool)
         and current_revision >= 0
     )
+    # Prevent legacy partial updates from replacing an established USB pairing.
     if "remote_usb_revision" not in incoming:
         if valid_current and "remote_usb" in incoming:
             return {key: value for key, value in incoming.items() if key != "remote_usb"}
         return incoming
+    # Reject malformed and out-of-order revisions while preserving other keys.
     revision = incoming.get("remote_usb_revision")
     if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
         raise ValueError("Remote USB config revision must be a non-negative integer")

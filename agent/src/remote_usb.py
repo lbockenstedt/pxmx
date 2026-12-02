@@ -55,6 +55,7 @@ def _vidpids(values: Any) -> set[str]:
 
 def filter_stale_remote_usb_config(current: Any, incoming: Any) -> dict:
     """Drop only stale USB settings while preserving unrelated config updates."""
+    # Validate the incoming config and inspect the saved revision.
     if not isinstance(incoming, dict):
         raise ValueError("Agent config must be an object")
     current_revision = current.get("remote_usb_revision") if isinstance(current, dict) else None
@@ -63,12 +64,14 @@ def filter_stale_remote_usb_config(current: Any, incoming: Any) -> dict:
         and not isinstance(current_revision, bool)
         and current_revision >= 0
     )
+    # Prevent legacy partial updates from replacing an established USB pairing.
     if "remote_usb_revision" not in incoming:
         if valid_current and "remote_usb" in incoming:
             filtered = dict(incoming)
             filtered.pop("remote_usb", None)
             return filtered
         return incoming
+    # Reject malformed and out-of-order revisions while preserving other keys.
     revision = incoming.get("remote_usb_revision")
     if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
         raise ValueError("Remote USB config revision must be a non-negative integer")
