@@ -34,6 +34,10 @@ AGENT_SECRET=""
 ONBOARDING_PSK=""
 TENANT_HINT=""
 
+# --reset-identity: do not carry over this box's AGENT_SECRET or INSTALL_UUID. Use
+# it on a cloned/restored host so it registers as a new agent, not as the original.
+RESET_IDENTITY=0
+
 # Parse arguments
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -45,6 +49,7 @@ while [[ "$#" -gt 0 ]]; do
         --secret) AGENT_SECRET="$2"; shift ;;
         --onboarding-psk) ONBOARDING_PSK="$2"; shift ;;
         --tenant-hint)     TENANT_HINT="$2"; shift ;;
+        --reset-identity) RESET_IDENTITY=1 ;;
         *) echo "Unknown parameter passed: $1"; exit 1 ;;
     esac
     shift
@@ -259,6 +264,7 @@ if [ -f "$INSTALL_DIR/.env" ]; then
     EXISTING_SECRET=$(grep "^AGENT_SECRET=" "$INSTALL_DIR/.env" 2>/dev/null \
                       | cut -d= -f2- | tr -d '\r\n' || true)
 fi
+[ "$RESET_IDENTITY" = "1" ] && EXISTING_SECRET=""
 FINAL_SECRET="${AGENT_SECRET:-$EXISTING_SECRET}"
 
 # ── Preserve existing onboarding PSK / tenant hint across reinstalls ──────────
@@ -385,6 +391,15 @@ fi
 # SPOKE_IP/SPOKE_URL are recorded here for reference; the authoritative runtime
 # value is the flag baked into the unit's ExecStart below (systemd does not
 # source this file — only the agent reads it, and only for the secret).
+# Keep the minted INSTALL_UUID (and its machine binding) across a re-install so the
+# hub does not log a `reimaged` event for a box that was only updated. The agent
+# mints a new one at first start when the lines are absent (always, on reset).
+INSTALL_UUID_LINES=""
+if [ "$RESET_IDENTITY" = "1" ]; then
+    echo "Resetting identity (--reset-identity): AGENT_SECRET and INSTALL_UUID are not preserved. Use --id (or rename the host) so this agent does not reuse the original's id."
+elif [ -f "$INSTALL_DIR/.env" ]; then
+    INSTALL_UUID_LINES=$(grep -E "^INSTALL_UUID(_MACHINE)?=" "$INSTALL_DIR/.env" || true)
+fi
 cat <<EOF > "$INSTALL_DIR/.env"
 SPOKE_IP=$SPOKE_IP
 SPOKE_URL=$SPOKE_URL
@@ -392,6 +407,7 @@ ${AGENT_ID_LINE}
 AGENT_SECRET=$FINAL_SECRET
 ONBOARDING_PSK=$FINAL_PSK
 TENANT_HINT=$FINAL_TENANT_HINT
+${INSTALL_UUID_LINES}
 EOF
 
 # ── Systemd service ───────────────────────────────────────────────────────────
