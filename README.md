@@ -214,6 +214,7 @@ curl -sSL https://raw.githubusercontent.com/lbockenstedt/pxmx/main/agent/install
 | `--spoke-url URL` | Explicit full WebSocket URL to the spoke agent listener. |
 | `--id` | Unique agent identifier (defaults to host hostname). |
 | `--secret` | Agent pre-shared key matching spoke configuration. |
+| `--reset-identity` | Do not carry over this host's `AGENT_SECRET` or `INSTALL_UUID`; the agent mints a new install UUID at first start. Use on a cloned or restored host, together with `--id` (or a new hostname): the agent id defaults to the hostname, so a clone that keeps it still collides with the original on the hub. Without the flag a re-install keeps the install UUID, so the hub does not log a `reimaged` event. |
 
 **Agent Environment Variables (`/etc/lm-agent/config.json` or systemd unit):**
 - `SPOKE_URL`: Pinned WebSocket endpoint for the parent spoke coordinator.
