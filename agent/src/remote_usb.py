@@ -414,9 +414,22 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
     # Live kernel state also recovers stale attachments when the state file is lost.
     for key, port in list(current.items()):
         if key not in desired:
-            _run(["usbip", "detach", "-p", str(port)], timeout=15, check=False)
+            try:
+                _run(["usbip", "detach", "-p", str(port)], timeout=15)
+            except Exception as detach_exc:
+                logger.warning(
+                    "Remote USB detach failed for port %s: %s", port, detach_exc)
             current.pop(key, None)
             attached.pop(key, None)
+
+    # Verify that all stale imports were actually detached.
+    remaining = _imported_ports()
+    stale_live = {k for k in remaining if k not in desired}
+    if stale_live:
+        state["attached"] = dict(remaining)
+        raise RuntimeError(
+            "usbip detach failed: stale imports still attached: %s" % stale_live
+        )
 
     # Discard saved ownership entries that the kernel no longer reports.
     for key in list(attached):
