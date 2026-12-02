@@ -103,6 +103,46 @@ def test_importer_attaches_only_remote_vidpids_in_the_allowlist(monkeypatch):
     assert attached == {("172.16.4.10", "1-2"): 0}
 
 
+def test_importer_detaches_existing_devices_when_any_source_is_unreachable(monkeypatch):
+    """Fail closed when an incomplete source roster cannot verify current imports."""
+    current = {"172.16.4.10/1-2": 1}
+    commands = []
+
+    def fake_run(argv, **kwargs):
+        commands.append(argv)
+        if argv[:3] == ["usbip", "list", "-r"]:
+            if argv[3] == "172.16.4.11":
+                raise RuntimeError("peer offline")
+            return subprocess.CompletedProcess(
+                argv, 0,
+                "Exportable USB devices\n"
+                " - 172.16.4.10\n"
+                "    1-2: Certified USB adapter (0bda:8176)\n",
+                "",
+            )
+        if argv[:3] == ["usbip", "detach", "-p"]:
+            port = int(argv[3])
+            current.pop(next(key for key, value in current.items() if value == port), None)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    monkeypatch.setattr(remote_usb, "_imported_ports", lambda: dict(current))
+    state = {"attached": {"172.16.4.10/1-2": 1}}
+
+    with pytest.raises(RuntimeError, match="peer offline"):
+        remote_usb._reconcile_importer(
+            [
+                {"address": "172.16.4.10", "vidpids": ["0bda:8176"]},
+                {"address": "172.16.4.11", "vidpids": ["0bda:8176"]},
+            ],
+            state,
+        )
+
+    assert ["usbip", "detach", "-p", "1"] in commands
+    assert current == {}
+    assert state["attached"] == {}
+
+
 def test_importer_failure_does_not_disable_local_exporter(monkeypatch, tmp_path):
     """A remote importer outage must not revoke this node's working exports."""
     state = {"bound": ["1-2"], "attached": {}}

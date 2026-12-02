@@ -378,19 +378,36 @@ def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dic
 def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
     """Attach certified remote USB devices and detach stale manager-owned ports."""
     desired: dict[str, str] = {}
-    # Restrict remote candidates to VID:PIDs in the platform-certified list.
-    for source in sources:
-        address = _private_ipv4(source.get("address"))
-        allowed = _vidpids(source.get("vidpids"))
-        if not allowed:
-            continue
-        output = _run(["usbip", "list", "-r", address], timeout=20).stdout
-        for busid, vidpid in parse_export_devices(output).items():
-            if vidpid in allowed:
-                desired[f"{address}/{busid}"] = address
-
     current = _imported_ports()
     attached = dict(state.get("attached") or {})
+    # Restrict remote candidates to VID:PIDs in the platform-certified list.
+    try:
+        for source in sources:
+            address = _private_ipv4(source.get("address"))
+            allowed = _vidpids(source.get("vidpids"))
+            if not allowed:
+                continue
+            output = _run(["usbip", "list", "-r", address], timeout=20).stdout
+            for busid, vidpid in parse_export_devices(output).items():
+                if vidpid in allowed:
+                    desired[f"{address}/{busid}"] = address
+    except Exception as exc:
+        # An incomplete source list cannot prove existing imports remain allowed.
+        for port in current.values():
+            try:
+                _run(["usbip", "detach", "-p", str(port)], timeout=15, check=False)
+            except Exception as detach_exc:
+                logger.warning(
+                    "Remote USB fail-closed detach failed for port %s: %s",
+                    port, detach_exc)
+        remaining = _imported_ports()
+        state["attached"] = dict(remaining)
+        if remaining:
+            raise RuntimeError(
+                "USB/IP source discovery failed and existing imports could not all be detached"
+            ) from exc
+        raise
+
     # Live kernel state also recovers stale attachments when the state file is lost.
     for key, port in list(current.items()):
         if key not in desired:
