@@ -489,6 +489,7 @@ def reconcile(config: dict, agent: Any) -> dict:
         imported_count, state = _reconcile_importer(sources, state)
     except Exception as exc:
         import_error = str(exc)[:240]
+        imported_count = len(state.get("attached") or {})
 
     # Persist successful partial state and report each role independently.
     _save_state(state)
@@ -510,7 +511,7 @@ def reconcile(config: dict, agent: Any) -> dict:
             "status": "partial" if exporter_status == "active" else "error",
             "message": f"importer: {import_error}",
             "exported": exported_count,
-            "imported": 0,
+            "imported": imported_count,
             "exporter_status": exporter_status,
             "importer_status": importer_status,
             "checked_at": time.time(),

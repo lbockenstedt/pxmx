@@ -213,11 +213,12 @@ class ProxmoxSpoke(BaseSpoke):
             # Persist so config is re-pushed on reconnect — deep-merge so
             # partial updates (runtime keys only) do not drop sibling keys.
             existing = self.agent_configs.get(agent_id)
+            try:
+                cfg = _filter_stale_remote_usb_config(
+                    existing if isinstance(existing, dict) else {}, cfg)
+            except ValueError as exc:
+                return {"status": "ERROR", "message": str(exc)}
             if isinstance(existing, dict):
-                try:
-                    cfg = _filter_stale_remote_usb_config(existing, cfg)
-                except ValueError as exc:
-                    return {"status": "ERROR", "message": str(exc)}
                 cfg = self._deep_merge_dicts(existing, cfg)
             self.agent_configs[agent_id] = cfg
             # Send the full merged config to the agent.

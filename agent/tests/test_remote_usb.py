@@ -180,6 +180,28 @@ def test_importer_failure_does_not_disable_local_exporter(monkeypatch, tmp_path)
     assert status["exported"] == 1
 
 
+def test_importer_error_reports_remaining_attachments(monkeypatch):
+    """Keep telemetry truthful when fail-closed detachment cannot complete."""
+    state = {"bound": [], "attached": {}}
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: state)
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(remote_usb, "_disable_exporter", lambda _state: None)
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+
+    def fail_with_remaining_import(sources, current):
+        current["attached"] = {"172.16.4.10/1-2": 1}
+        raise RuntimeError("USB/IP source discovery failed and existing imports could not all be detached")
+
+    monkeypatch.setattr(remote_usb, "_reconcile_importer", fail_with_remaining_import)
+    status = remote_usb.reconcile(
+        {"importer": {"sources": [{"address": "172.16.4.10", "vidpids": ["0bda:8176"]}]}},
+        object(),
+    )
+
+    assert status["importer_status"] == "error"
+    assert status["imported"] == 1
+
+
 def test_imported_ports_map_remote_busids_to_vhci_ports():
     """Map each kernel vhci port to the corresponding remote source."""
     output = (

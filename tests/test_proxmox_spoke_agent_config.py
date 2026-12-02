@@ -100,6 +100,24 @@ def test_set_agent_config_first_write_uses_config_as_is():
     assert sp.agent_configs["a-1"]["port"] == 8006
 
 
+def test_set_agent_config_rejects_malformed_first_usb_revision():
+    """Validate USB revisions before caching the first agent config."""
+    for revision in (True, -1, "5"):
+        cp = _FakeCP(
+            {"a-1": {"nodes": ["edge01"], "cluster_name": "c"}},
+            {"payload": {"data": {"status": "SUCCESS", "message": "ok"}}})
+        sp = ProxmoxSpoke("px-1", {}, control_plane=cp)
+
+        result = _run(sp.handle_command("SET_AGENT_CONFIG", {
+            "agent_id": "a-1",
+            "config": {"remote_usb_revision": revision, "remote_usb": {"exporter": {}}},
+        }))
+
+        assert result["status"] == "ERROR"
+        assert "a-1" not in sp.agent_configs
+        assert cp.last is None
+
+
 def test_set_agent_config_no_control_plane_still_merges():
     """Even without a control plane, the cache is deep-merged."""
     sp = ProxmoxSpoke("px-1", {}, control_plane=None)
