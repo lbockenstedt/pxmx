@@ -511,7 +511,17 @@ class ProxmoxAgent:
         else:
             self.spoke_url = _normalize_spoke_url(spoke_url)    # None/"" → hub auto-discovery
         # Agent id and its shared secret.
-        self.agent_id = agent_id
+        # A hub-assigned (tenant-prefixed) id, persisted by SET_AGENT_ID, beats the
+        # hostname / pinned --id so the agent keeps it across restarts.
+        # A cloned .env (different machine fingerprint) must not inherit the
+        # origin's assigned id.
+        _assigned = self._env_get("AGENT_ID_ASSIGNED")
+        _stored_fp = self._env_get("INSTALL_UUID_MACHINE")
+        _cur_fp = self._machine_fingerprint() if _stored_fp else ""
+        if _assigned and (not self._env_get("INSTALL_UUID")
+                          or (_stored_fp and _cur_fp and _stored_fp != _cur_fp)):
+            _assigned = ""
+        self.agent_id = _assigned or agent_id
         self.secret = secret or self._load_secret()
         # No secret is OK — we will connect without one and wait for approval.
         # Optional tenant-scoped onboarding key (installer's --onboarding-psk /
@@ -845,6 +855,42 @@ class ProxmoxAgent:
         with open(env_path, "w") as f:
             f.writelines(lines)
 
+    def _apply_assigned_agent_id(self, data: dict, websocket) -> dict:
+        """Adopt the id the hub assigned (SET_AGENT_ID) and reconnect under it.
+
+        Refuses a bad id or a request aimed at another install_uuid. The id is
+        persisted to .env (AGENT_ID_ASSIGNED) before the ack so a restart keeps it;
+        the socket is closed shortly after the ack so the run loop re-handshakes
+        with the new id (the spoke authenticates by the shared agent secret, not by
+        id, so no re-approval is needed).
+        """
+        new_id = str((data or {}).get("agent_id") or "").strip()
+        target_uuid = str((data or {}).get("install_uuid") or "").strip()
+        # Only a well-formed id.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", new_id):
+            return {"status": "ERROR", "message": "invalid agent_id"}
+        # Only the agent the hub meant (same-named agents differ by install_uuid).
+        if not target_uuid or target_uuid != self.install_uuid:
+            return {"status": "ERROR", "message": "install_uuid mismatch"}
+        if new_id == self.agent_id:
+            return {"status": "SUCCESS", "message": "already using this id"}
+        try:
+            self._env_upsert({"AGENT_ID_ASSIGNED": new_id})
+        except Exception as e:  # noqa: BLE001
+            return {"status": "ERROR", "message": f"could not persist agent id: {e}"}
+        logger.info("Hub assigned agent id %s -> %s; reconnecting", self.agent_id, new_id)
+
+        async def _reconnect():
+            """Close the socket after the ack (sent under the old id) has gone out."""
+            await asyncio.sleep(1.0)
+            self.agent_id = new_id
+            try:
+                await websocket.close()
+            except Exception:  # noqa: BLE001
+                pass
+        asyncio.create_task(_reconnect())
+        return {"status": "SUCCESS", "message": f"agent id set to {new_id}"}
+
     def _ensure_install_uuid(self) -> str:
         """Return this agent's stable install UUID, minting + persisting it on first start.
 
@@ -875,14 +921,15 @@ class ProxmoxAgent:
                         existing[:8], stored_fp[:8], cur_fp[:8])
                     new_uuid = str(uuid.uuid4())
                     self._env_upsert({"INSTALL_UUID": new_uuid,
-                                      "INSTALL_UUID_MACHINE": cur_fp})
+                                      "INSTALL_UUID_MACHINE": cur_fp,
+                                      "AGENT_ID_ASSIGNED": ""})
                     return self._env_get("INSTALL_UUID")
                 if cur_fp and not stored_fp:
                     self._env_upsert({"INSTALL_UUID_MACHINE": cur_fp})
                 return existing
             # No UUID yet: mint one bound to this machine.
             new_uuid = str(uuid.uuid4())
-            upd = {"INSTALL_UUID": new_uuid}
+            upd = {"INSTALL_UUID": new_uuid, "AGENT_ID_ASSIGNED": ""}
             if cur_fp:
                 upd["INSTALL_UUID_MACHINE"] = cur_fp
             self._env_upsert(upd)
@@ -2558,6 +2605,11 @@ class ProxmoxAgent:
                         level = set_log_level(data.get("enabled"))
                         result = {"status": "SUCCESS",
                                   "message": f"Log level → {logging.getLevelName(level)}"}
+
+                    # The hub renames this agent (tenant-prefixed id). Verified against
+                    # our install_uuid so a same-named sibling can't be renamed by mistake.
+                    elif cmd_type == "SET_AGENT_ID":
+                        result = self._apply_assigned_agent_id(data, websocket)
 
                     # Run a local command in a worker thread.
                     elif cmd_type == "RUN_COMMAND":
