@@ -84,6 +84,7 @@ def parse_imported_ports(output: str) -> dict[str, int]:
     for line in (output or "").splitlines():
         match = _PORT_RE.match(line)
         if match:
+            # Finish the previous complete record before moving to this port.
             if current_port is not None and current_address and current_busid:
                 ports[f"{current_address}/{current_busid}"] = current_port
             current_port = int(match.group(1))
@@ -96,6 +97,7 @@ def parse_imported_ports(output: str) -> dict[str, int]:
             current_address = line.split("Remote host:", 1)[1].strip()
         elif "Remote busid:" in line:
             current_busid = line.split("Remote busid:", 1)[1].strip()
+    # Include the final record, which has no following port marker.
     if current_port is not None and current_address and current_busid:
         ports[f"{current_address}/{current_busid}"] = current_port
     return ports
@@ -158,6 +160,7 @@ def _run(argv: list[str], *, input_text: str | None = None,
 
 def _load_state() -> dict:
     """Load this manager's persisted USB/IP ownership state."""
+    # A missing state file is a normal first-run condition.
     try:
         value = json.loads(_STATE_PATH.read_text())
     except FileNotFoundError:
@@ -165,6 +168,7 @@ def _load_state() -> dict:
     if not isinstance(value, dict):
         raise ValueError("USB/IP state file is not a JSON object")
     attached = value.get("attached")
+    # Validate persisted identifiers before using them in host commands.
     return {
         "bound": [
             item for item in value.get("bound", [])
@@ -314,6 +318,7 @@ def _release_exports(state: dict) -> None:
 
 def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dict]:
     """Apply exporter firewall, bind certified USB devices, and start usbipd."""
+    # Validate peer inputs and install the peer-only firewall before binding.
     listen = _private_ipv4(config.get("address"))
     clients = sorted({_private_ipv4(item) for item in config.get("allowed_clients", [])})
     allowed = _vidpids(config.get("vidpids"))
@@ -326,6 +331,7 @@ def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dic
     desired = _present_allowlisted(allowed, _assigned_busids(agent))
     previous = set(state.get("bound", []))
     current = _bound_busids()
+    # Remove stale kernel bindings before binding the current certified set.
     _unbind(sorted((previous | current) - desired))
     for busid in sorted(desired):
         if busid not in current:
@@ -338,6 +344,7 @@ def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dic
 def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
     """Attach certified remote USB devices and detach stale manager-owned ports."""
     desired: dict[str, str] = {}
+    # Restrict remote candidates to VID:PIDs in the platform-certified list.
     for source in sources:
         address = _private_ipv4(source.get("address"))
         allowed = _vidpids(source.get("vidpids"))
@@ -352,6 +359,7 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
         _run(["usbip", "port"], timeout=15, check=False).stdout
     )
     attached = dict(state.get("attached") or {})
+    # Detach manager-owned ports that are no longer in the desired source set.
     for key, port in list(attached.items()):
         if key not in desired:
             _run(["usbip", "detach", "-p", str(port)], timeout=15, check=False)
@@ -363,6 +371,7 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
 
     if desired:
         _run(["modprobe", "vhci_hcd"])
+    # Attach only remaining approved devices and refresh kernel port numbers.
     for key, address in desired.items():
         if key in current:
             attached[key] = current[key]
@@ -383,6 +392,7 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
 
 def reconcile(config: dict, agent: Any) -> dict:
     """Apply the desired exporter/importer roles and return a status snapshot."""
+    # Normalize role config and recover the last known ownership state.
     state = _load_state()
     exporter = config.get("exporter") if isinstance(config, dict) else None
     importer = config.get("importer") if isinstance(config, dict) else None
@@ -401,6 +411,7 @@ def reconcile(config: dict, agent: Any) -> dict:
         return {"status": "disabled", "exported": 0, "imported": 0, "checked_at": time.time()}
 
     exported_count = 0
+    # Dependencies are needed only while either role has desired state.
     try:
         _ensure_dependencies()
     except Exception:
@@ -417,6 +428,7 @@ def reconcile(config: dict, agent: Any) -> dict:
     else:
         _disable_exporter(state)
 
+    # An importer outage must not tear down a healthy local exporter.
     import_error = None
     imported_count = 0
     try:
@@ -424,6 +436,7 @@ def reconcile(config: dict, agent: Any) -> dict:
     except Exception as exc:
         import_error = str(exc)[:240]
 
+    # Persist successful partial state and report each role independently.
     _save_state(state)
     if import_error:
         return {
