@@ -506,3 +506,56 @@ def test_reconcile_importer_fails_when_stale_detach_remains_live(monkeypatch):
 
     assert state["attached"] == {"172.16.4.20/1-2": 1}
 
+
+def test_imported_ports_raises_on_nonzero_usbip_port_exit(monkeypatch):
+    """_imported_ports must reject nonzero usbip port status explicitly."""
+    def fake_run(argv, **kwargs):
+        if argv[:2] == ["usbip", "port"]:
+            return subprocess.CompletedProcess(argv, 1, "", "device error")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    with pytest.raises(RuntimeError, match="usbip port returned 1"):
+        remote_usb._imported_ports()
+
+
+def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypatch):
+    """Post-detach usbip port failure must raise and retain last verified mapping."""
+    live = {"172.16.4.10/1-2": 1}
+    # First call returns the live mapping; second call (post-detach) fails.
+    call_count = [0]
+
+    def fake_imported_ports():
+        call_count[0] += 1
+        if call_count[0] == 1:
+            return dict(live)
+        raise RuntimeError("usbip port returned 1: device error")
+
+    monkeypatch.setattr(remote_usb, "_imported_ports", fake_imported_ports)
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["usbip", "detach", "-p"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:3] == ["usbip", "list", "-r"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                "Exportable USB devices\n"
+                "======================\n"
+                " - 172.16.4.10\n"
+                "    1-2: Certified USB adapter (0bda:8176)\n",
+                "",
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    state = {"attached": {"172.16.4.10/1-2": 1}}
+
+    with pytest.raises(RuntimeError, match="usbip port returned 1"):
+        remote_usb._reconcile_importer(
+            [{"address": "172.16.4.10", "vidpids": ["0bda:8176"]}],
+            state,
+        )
+
+    # state retains the last verified live mapping despite the failed read
+    assert state["attached"] == {"172.16.4.10/1-2": 1}
+

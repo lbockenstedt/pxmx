@@ -135,9 +135,12 @@ def parse_imported_ports(output: str) -> dict[str, int]:
 
 def _imported_ports() -> dict[str, int]:
     """Return currently imported USB/IP ports from the live kernel view."""
-    return parse_imported_ports(
-        _run(["usbip", "port"], timeout=15, check=False).stdout
-    )
+    result = _run(["usbip", "port"], timeout=15)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "usbip port returned %d: %s" % (result.returncode, result.stderr.strip())
+        )
+    return parse_imported_ports(result.stdout)
 
 
 def parse_qemu_usb_reservations(contents: list[str]) -> tuple[set[str], set[str]]:
@@ -423,7 +426,11 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
             attached.pop(key, None)
 
     # Verify that all stale imports were actually detached.
-    remaining = _imported_ports()
+    try:
+        remaining = _imported_ports()
+    except Exception:
+        state["attached"] = dict(current)
+        raise
     stale_live = {k for k in remaining if k not in desired}
     if stale_live:
         state["attached"] = dict(remaining)
