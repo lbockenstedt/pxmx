@@ -53,6 +53,33 @@ def _vidpids(values: Any) -> set[str]:
     }
 
 
+def filter_stale_remote_usb_config(current: Any, incoming: Any) -> dict:
+    """Drop only stale USB settings while preserving unrelated config updates."""
+    if not isinstance(incoming, dict):
+        raise ValueError("Agent config must be an object")
+    current_revision = current.get("remote_usb_revision") if isinstance(current, dict) else None
+    valid_current = (
+        isinstance(current_revision, int)
+        and not isinstance(current_revision, bool)
+        and current_revision >= 0
+    )
+    if "remote_usb_revision" not in incoming:
+        if valid_current and "remote_usb" in incoming:
+            filtered = dict(incoming)
+            filtered.pop("remote_usb", None)
+            return filtered
+        return incoming
+    revision = incoming.get("remote_usb_revision")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise ValueError("Remote USB config revision must be a non-negative integer")
+    if valid_current and revision < current_revision:
+        filtered = dict(incoming)
+        filtered.pop("remote_usb", None)
+        filtered.pop("remote_usb_revision", None)
+        return filtered
+    return incoming
+
+
 def parse_export_busids(output: str) -> set[str]:
     """Parse bus IDs from Linux usbip's human-readable remote export listing."""
     return {
@@ -101,6 +128,13 @@ def parse_imported_ports(output: str) -> dict[str, int]:
     if current_port is not None and current_address and current_busid:
         ports[f"{current_address}/{current_busid}"] = current_port
     return ports
+
+
+def _imported_ports() -> dict[str, int]:
+    """Return currently imported USB/IP ports from the live kernel view."""
+    return parse_imported_ports(
+        _run(["usbip", "port"], timeout=15, check=False).stdout
+    )
 
 
 def parse_qemu_usb_reservations(contents: list[str]) -> tuple[set[str], set[str]]:
@@ -355,16 +389,16 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
             if vidpid in allowed:
                 desired[f"{address}/{busid}"] = address
 
-    current = parse_imported_ports(
-        _run(["usbip", "port"], timeout=15, check=False).stdout
-    )
+    current = _imported_ports()
     attached = dict(state.get("attached") or {})
-    # Detach manager-owned ports that are no longer in the desired source set.
-    for key, port in list(attached.items()):
+    # Live kernel state also recovers stale attachments when the state file is lost.
+    for key, port in list(current.items()):
         if key not in desired:
             _run(["usbip", "detach", "-p", str(port)], timeout=15, check=False)
+            current.pop(key, None)
             attached.pop(key, None)
 
+    # Discard saved ownership entries that the kernel no longer reports.
     for key in list(attached):
         if key not in current:
             attached.pop(key, None)
@@ -380,9 +414,7 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
         if not _BUSID_RE.fullmatch(busid):
             continue
         _run(["usbip", "attach", "-r", address, "-b", busid], timeout=30)
-        current = parse_imported_ports(
-            _run(["usbip", "port"], timeout=15, check=False).stdout
-        )
+        current = _imported_ports()
         if key not in current:
             raise RuntimeError(f"usbip attach returned without importing {key}")
         attached[key] = current[key]
@@ -402,8 +434,10 @@ def reconcile(config: dict, agent: Any) -> dict:
     sources = importer.get("sources") if isinstance(importer.get("sources"), list) else []
     import_enabled = bool(sources)
 
+    # Inspect live imports too; saved state can be missing after an agent restart.
+    live_imports = _imported_ports() if shutil.which("usbip") else {}
     if (not export_enabled and not import_enabled and not state["bound"]
-            and not state["attached"] and not _bound_busids()):
+            and not state["attached"] and not _bound_busids() and not live_imports):
         if shutil.which("systemctl"):
             _stop_usbip_service()
         if shutil.which("nft"):
@@ -438,22 +472,43 @@ def reconcile(config: dict, agent: Any) -> dict:
 
     # Persist successful partial state and report each role independently.
     _save_state(state)
+    if export_enabled:
+        if not exporter.get("allowed_clients"):
+            exporter_status = "waiting_for_pairing"
+        elif not _vidpids(exporter.get("vidpids")) or not exported_count:
+            exporter_status = "waiting_for_devices"
+        else:
+            exporter_status = "active"
+    else:
+        exporter_status = "disabled"
+    importer_status = (
+        "error" if import_error else
+        "active" if imported_count else "waiting_for_devices"
+    ) if import_enabled else "disabled"
     if import_error:
         return {
-            "status": "partial" if export_enabled else "error",
+            "status": "partial" if exporter_status == "active" else "error",
             "message": f"importer: {import_error}",
             "exported": exported_count,
             "imported": 0,
-            "exporter_status": "active" if export_enabled else "disabled",
-            "importer_status": "error",
+            "exporter_status": exporter_status,
+            "importer_status": importer_status,
             "checked_at": time.time(),
         }
+    if exported_count or imported_count:
+        status = "active"
+    elif exporter_status == "waiting_for_pairing" and not import_enabled:
+        status = "waiting_for_pairing"
+    elif export_enabled or import_enabled:
+        status = "waiting_for_devices"
+    else:
+        status = "disabled"
     return {
-        "status": "active" if export_enabled or import_enabled else "disabled",
+        "status": status,
         "exported": exported_count,
         "imported": imported_count,
-        "exporter_status": "active" if export_enabled else "disabled",
-        "importer_status": "active" if import_enabled else "disabled",
+        "exporter_status": exporter_status,
+        "importer_status": importer_status,
         "checked_at": time.time(),
     }
 

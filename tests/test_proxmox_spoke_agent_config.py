@@ -115,6 +115,36 @@ def test_set_agent_config_no_control_plane_still_merges():
     assert sp.agent_configs["a-1"]["port"] == 9000
 
 
+def test_set_agent_config_ignores_stale_remote_usb_revision():
+    """A delayed old USB config cannot replace the persisted newer pairing."""
+    cp = _FakeCP(
+        {"a-1": {"nodes": ["edge01"], "cluster_name": "c"}},
+        {"payload": {"data": {"status": "SUCCESS", "message": "ok"}}})
+    sp = ProxmoxSpoke("px-1", {}, control_plane=cp)
+    sp.agent_configs["a-1"] = {
+        "host": "px-host.example.com",
+        "remote_usb_revision": 5,
+        "remote_usb": {"exporter": {"enabled": False, "allowed_clients": []}},
+    }
+
+    _run(sp.handle_command("SET_AGENT_CONFIG", {
+        "agent_id": "a-1",
+        "config": {
+            "host": "px-new.example.com",
+            "remote_usb_revision": 4,
+            "remote_usb": {"exporter": {"enabled": True, "allowed_clients": ["172.16.4.20"]}},
+        },
+    }))
+
+    merged = sp.agent_configs["a-1"]
+    assert merged["host"] == "px-new.example.com"
+    assert merged["remote_usb_revision"] == 5
+    assert merged["remote_usb"]["exporter"] == {
+        "enabled": False, "allowed_clients": [],
+    }
+    assert cp.last["data"]["remote_usb_revision"] == 5
+
+
 def test_set_agent_config_missing_agent_id_errors():
     """Missing agent_id returns an error."""
     cp = _FakeCP({"a-1": {}}, None)

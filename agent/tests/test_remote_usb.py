@@ -16,6 +16,39 @@ def test_private_ipv4_accepts_only_rfc1918_hosts():
         remote_usb._private_ipv4("2001:db8::1")
 
 
+def test_stale_remote_usb_revision_is_filtered_without_dropping_other_config():
+    """Ignore old USB state while retaining unrelated current configuration."""
+    incoming = {
+        "remote_usb_revision": 4,
+        "remote_usb": {"exporter": {"enabled": True}},
+        "client_simulation": {"enabled": True},
+    }
+
+    filtered = remote_usb.filter_stale_remote_usb_config(
+        {"remote_usb_revision": 5}, incoming)
+
+    assert filtered == {"client_simulation": {"enabled": True}}
+
+
+def test_unversioned_remote_usb_cannot_replace_versioned_state():
+    """Legacy partial writes cannot overwrite a revisioned USB pairing."""
+    filtered = remote_usb.filter_stale_remote_usb_config(
+        {"remote_usb_revision": 5},
+        {"remote_usb": {"exporter": {"enabled": False}}, "host": "px-new"},
+    )
+    assert filtered == {"host": "px-new"}
+
+
+def test_remote_usb_revision_rejects_malformed_values():
+    """Reject bools and negative revisions rather than treating them as integers."""
+    with pytest.raises(ValueError, match="non-negative integer"):
+        remote_usb.filter_stale_remote_usb_config({}, {"remote_usb_revision": True})
+    with pytest.raises(ValueError, match="non-negative integer"):
+        remote_usb.filter_stale_remote_usb_config({}, {"remote_usb_revision": -1})
+    with pytest.raises(ValueError, match="object"):
+        remote_usb.filter_stale_remote_usb_config({}, ["invalid"])
+
+
 def test_export_list_parses_linux_usbip_remote_listing():
     """Read exported bus IDs from the format emitted by usbip list --remote."""
     output = (
@@ -266,4 +299,120 @@ def test_inactive_remote_usb_does_not_require_a_tenant_binding():
 
     agent = SimpleNamespace(config={"client_simulation": {}})
     assert remote_usb._tenant_scope_error({}, agent) is None
+
+
+def test_reconcile_importer_detaches_live_usbip_when_state_is_empty(monkeypatch):
+    """Even with empty saved state, a live imported port is detected and detached."""
+    # Simulate usbip port reporting one device at port 1.
+    monkeypatch.setattr(
+        remote_usb,
+        "_imported_ports",
+        lambda: {"172.16.4.10/1-2": 1},
+    )
+    commands = []
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["usbip", "detach", "-p"]:
+            commands.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+
+    count, state = remote_usb._reconcile_importer([], {"attached": {}})
+
+    assert count == 0
+    assert state["attached"] == {}
+    assert any(
+        cmd[:3] == ["usbip", "detach", "-p"] for cmd in commands
+    ), "expected a usbip detach command for the live port"
+
+
+def test_reconcile_skips_disabled_fast_path_with_live_import(monkeypatch):
+    """Live imported ports prevent the disabled fast path even with empty saved state."""
+    # usbip port reports a device.
+    monkeypatch.setattr(
+        remote_usb,
+        "_imported_ports",
+        lambda: {"172.16.4.10/1-2": 1},
+    )
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: set())
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: {"bound": [], "attached": {}})
+
+    detach_commands = []
+    disable_commands = []
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["usbip", "detach", "-p"]:
+            detach_commands.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "usbip" if name == "usbip" else None)
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(remote_usb, "_disable_exporter", lambda _state: disable_commands.append("disabled"))
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+
+    status = remote_usb.reconcile({}, object())
+
+    assert detach_commands, "expected usbip detach for the live port"
+    assert disable_commands == ["disabled"]
+    assert status["status"] == "disabled"
+
+
+def test_reconcile_exporter_status_waiting_for_pairing_when_no_clients(monkeypatch):
+    """An enabled exporter with no allowed_clients reports waiting_for_pairing."""
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: {"bound": [], "attached": {}})
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: set())
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(
+        remote_usb,
+        "_reconcile_exporter",
+        lambda config, agent, state: (0, state),
+    )
+    monkeypatch.setattr(remote_usb, "_reconcile_importer", lambda sources, state: (0, state))
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+
+    status = remote_usb.reconcile(
+        {
+            "exporter": {
+                "enabled": True,
+                "address": "172.16.4.10",
+                "allowed_clients": [],
+                "vidpids": ["0bda:8176"],
+            },
+        },
+        object(),
+    )
+
+    assert status["exporter_status"] == "waiting_for_pairing"
+    assert status["status"] == "waiting_for_pairing"
+
+
+def test_reconcile_exporter_status_waiting_for_devices_when_exporter_returns_zero(monkeypatch):
+    """Exporter with valid clients but zero devices reports waiting_for_devices."""
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: {"bound": [], "attached": {}})
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: set())
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(
+        remote_usb,
+        "_reconcile_exporter",
+        lambda config, agent, state: (0, state),
+    )
+    monkeypatch.setattr(remote_usb, "_reconcile_importer", lambda sources, state: (0, state))
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+
+    status = remote_usb.reconcile(
+        {
+            "exporter": {
+                "enabled": True,
+                "address": "172.16.4.10",
+                "allowed_clients": ["172.16.4.20"],
+                "vidpids": ["0bda:8176"],
+            },
+        },
+        object(),
+    )
+
+    assert status["exporter_status"] == "waiting_for_devices"
+    assert status["status"] == "waiting_for_devices"
 

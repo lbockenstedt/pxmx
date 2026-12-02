@@ -43,6 +43,31 @@ except ImportError:
 logger = logging.getLogger("ProxmoxSpoke")
 
 
+def _filter_stale_remote_usb_config(current: dict, incoming: dict) -> dict:
+    """Drop unversioned or stale USB state without losing unrelated config."""
+    if not isinstance(incoming, dict):
+        raise ValueError("Agent config must be an object")
+    current_revision = current.get("remote_usb_revision")
+    valid_current = (
+        isinstance(current_revision, int)
+        and not isinstance(current_revision, bool)
+        and current_revision >= 0
+    )
+    if "remote_usb_revision" not in incoming:
+        if valid_current and "remote_usb" in incoming:
+            return {key: value for key, value in incoming.items() if key != "remote_usb"}
+        return incoming
+    revision = incoming.get("remote_usb_revision")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise ValueError("Remote USB config revision must be a non-negative integer")
+    if valid_current and revision < current_revision:
+        return {
+            key: value for key, value in incoming.items()
+            if key not in {"remote_usb", "remote_usb_revision"}
+        }
+    return incoming
+
+
 def _vm_destroy_cmd(vmid, kind: str) -> str:
     """``qm``/``pct destroy <vmid> --purge``, preferring the shared builder.
 
@@ -186,6 +211,10 @@ class ProxmoxSpoke(BaseSpoke):
             # partial updates (runtime keys only) do not drop sibling keys.
             existing = self.agent_configs.get(agent_id)
             if isinstance(existing, dict):
+                try:
+                    cfg = _filter_stale_remote_usb_config(existing, cfg)
+                except ValueError as exc:
+                    return {"status": "ERROR", "message": str(exc)}
                 cfg = self._deep_merge_dicts(existing, cfg)
             self.agent_configs[agent_id] = cfg
             # Send the full merged config to the agent.
