@@ -1,5 +1,7 @@
 """Pure parsing and network-policy tests for the Remote USB agent."""
 
+import subprocess
+
 import pytest
 
 from src import remote_usb
@@ -20,36 +22,39 @@ def test_export_list_parses_linux_usbip_remote_listing():
         "Exportable USB devices\n"
         "======================\n"
         " - 172.16.4.10\n"
-        "        1-2: Realtek Wireless Adapter\n"
-        "        2-1.3: Other USB Device\n"
+        "        1-2: Realtek Wireless Adapter (0bda:8176)\n"
+        "        2-1.3: Other USB Device (dead:beef)\n"
         "        malformed: ignored\n"
     )
     assert remote_usb.parse_export_busids(output) == {"1-2", "2-1.3"}
+    assert remote_usb.parse_export_devices(output) == {
+        "1-2": "0bda:8176",
+        "2-1.3": "dead:beef",
+    }
 
 
-def test_importer_attaches_remote_busids_from_linux_usbip_listing(monkeypatch):
-    """Attach exported devices reported in the real usbip remote-list format."""
-    import subprocess
-
-    attached = False
+def test_importer_attaches_only_remote_vidpids_in_the_allowlist(monkeypatch):
+    """Do not attach remote devices outside the platform-provided allowlist."""
+    attached = {}
 
     def fake_run(argv, **kwargs):
-        nonlocal attached
         if argv[:3] == ["usbip", "list", "-r"]:
             output = (
                 "Exportable USB devices\n"
                 "======================\n"
                 " - 172.16.4.10\n"
-                "        1-2: Certified USB adapter\n"
+                "        1-2: Certified USB adapter (0bda:8176)\n"
+                "        1-3: Uncertified device (dead:beef)\n"
             )
         elif argv[:2] == ["usbip", "port"]:
-            output = (
-                "Port 00: <Port in Use> at High Speed(480Mbps)\n"
-                "    Remote host: 172.16.4.10\n"
-                "    Remote busid: 1-2\n"
-            ) if attached else ""
+            output = "".join(
+                f"Port {port:02d}: <Port in Use> at High Speed(480Mbps)\n"
+                f"    Remote host: {address}\n"
+                f"    Remote busid: {busid}\n"
+                for (address, busid), port in attached.items()
+            )
         elif argv[:2] == ["usbip", "attach"]:
-            attached = True
+            attached[(argv[3], argv[5])] = len(attached)
             output = ""
         else:
             output = ""
@@ -62,6 +67,7 @@ def test_importer_attaches_remote_busids_from_linux_usbip_listing(monkeypatch):
     )
     assert count == 1
     assert state["attached"] == {"172.16.4.10/1-2": 0}
+    assert attached == {("172.16.4.10", "1-2"): 0}
 
 
 def test_importer_failure_does_not_disable_local_exporter(monkeypatch, tmp_path):
@@ -161,6 +167,67 @@ def test_exporter_rebinds_after_restart_and_unbinds_unapproved_exports(monkeypat
     assert state["bound"] == ["1-2"]
     assert ["usbip", "unbind", "-b", "2-1"] in commands
     assert ["usbip", "bind", "-b", "1-2"] in commands
+
+
+def test_exporter_without_allowlisted_clients_releases_live_bindings(monkeypatch):
+    """Release kernel bindings even when persisted exporter state is empty."""
+    unbound = []
+    monkeypatch.setattr(remote_usb, "_apply_firewall", lambda *_: None)
+    monkeypatch.setattr(remote_usb, "_stop_usbip_service", lambda: None)
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: {"2-1"})
+    monkeypatch.setattr(remote_usb, "_unbind", lambda busids: unbound.extend(busids))
+
+    count, state = remote_usb._reconcile_exporter(
+        {
+            "address": "172.16.4.10",
+            "allowed_clients": [],
+            "vidpids": [],
+        },
+        object(),
+        {"bound": []},
+    )
+
+    assert count == 0
+    assert state["bound"] == []
+    assert unbound == ["2-1"]
+
+
+def test_disable_exporter_releases_persisted_and_live_bindings(monkeypatch):
+    """Remove stale kernel exports after blocking USB/IP network access."""
+    calls = []
+
+    def fake_run(argv, **_):
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "nft" if name == "nft" else None)
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    monkeypatch.setattr(remote_usb, "_apply_firewall", lambda *_: calls.append("blocked"))
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: {"2-1"})
+    monkeypatch.setattr(remote_usb, "_unbind", lambda busids: calls.append(sorted(busids)))
+    monkeypatch.setattr(remote_usb, "_stop_usbip_service", lambda: calls.append("stopped"))
+    monkeypatch.setattr(remote_usb, "_remove_firewall", lambda: calls.append("removed"))
+    state = {"bound": ["1-2"]}
+
+    remote_usb._disable_exporter(state)
+
+    assert calls == ["blocked", ["1-2", "2-1"], "stopped", "removed"]
+    assert state["bound"] == []
+
+
+def test_reconcile_cleans_live_bindings_missing_from_saved_state(monkeypatch):
+    """Do not take the disabled fast path while USB/IP exports remain bound."""
+    calls = []
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: {"bound": [], "attached": {}})
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: {"2-1"})
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(remote_usb, "_disable_exporter", lambda _state: calls.append("disabled"))
+    monkeypatch.setattr(remote_usb, "_reconcile_importer", lambda _sources, state: (0, state))
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+
+    status = remote_usb.reconcile({}, object())
+
+    assert status["status"] == "disabled"
+    assert calls == ["disabled"]
 
 
 def test_active_remote_usb_requires_matching_tenant_scope():

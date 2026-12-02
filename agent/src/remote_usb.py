@@ -20,6 +20,7 @@ _STATE_PATH = Path("/var/lib/pxmx/remote_usb_state.json")
 _VIDPID_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
 _BUSID_RE = re.compile(r"^\d+-[\d.]+$")
 _REMOTE_BUSID_RE = re.compile(r"^\s*([\d]+-[\d.]+):\s+")
+_REMOTE_VIDPID_RE = re.compile(r"\(([0-9a-f]{4}:[0-9a-f]{4})\)", re.IGNORECASE)
 _PORT_RE = re.compile(r"^\s*Port\s+(\d+):", re.MULTILINE)
 _QEMU_USB_RE = re.compile(r"^\s*usb\d+\s*:\s*(.*)$", re.MULTILINE)
 _HOST_RE = re.compile(r"(?:^|,)\s*host=([^,]+)")
@@ -60,6 +61,18 @@ def parse_export_busids(output: str) -> set[str]:
         if (match := _REMOTE_BUSID_RE.match(line))
         and _BUSID_RE.fullmatch(match.group(1))
     }
+
+
+def parse_export_devices(output: str) -> dict[str, str]:
+    """Parse remote bus IDs and VID:PIDs from usbip's export listing."""
+    devices = {}
+    for line in (output or "").splitlines():
+        busid = _REMOTE_BUSID_RE.match(line)
+        vidpid = _REMOTE_VIDPID_RE.search(line)
+        if (busid and _BUSID_RE.fullmatch(busid.group(1)) and vidpid
+                and _VIDPID_RE.fullmatch(vidpid.group(1).lower())):
+            devices[busid.group(1)] = vidpid.group(1).lower()
+    return devices
 
 
 def parse_imported_ports(output: str) -> dict[str, int]:
@@ -244,8 +257,7 @@ def _disable_exporter(state: dict) -> None:
         ).returncode == 0
     if table_exists:
         _apply_firewall(None, [])
-    _unbind(state.get("bound", []))
-    state["bound"] = []
+    _release_exports(state)
     _stop_usbip_service()
     if table_exists:
         _remove_firewall()
@@ -293,6 +305,13 @@ def _unbind(busids: list[str]) -> None:
         _run(["usbip", "unbind", "-b", busid], timeout=15, check=False)
 
 
+def _release_exports(state: dict) -> None:
+    """Release persisted and live USB/IP bindings before disabling exports."""
+    busids = set(state.get("bound", [])) | _bound_busids()
+    _unbind(sorted(busids))
+    state["bound"] = []
+
+
 def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dict]:
     """Apply exporter firewall, bind certified USB devices, and start usbipd."""
     listen = _private_ipv4(config.get("address"))
@@ -301,8 +320,7 @@ def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dic
     _apply_firewall(listen, clients)
     if not clients or not allowed:
         _stop_usbip_service()
-        _unbind(state.get("bound", []))
-        state["bound"] = []
+        _release_exports(state)
         return 0, state
     _run(["modprobe", "usbip_host"])
     desired = _present_allowlisted(allowed, _assigned_busids(agent))
@@ -326,8 +344,9 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
         if not allowed:
             continue
         output = _run(["usbip", "list", "-r", address], timeout=20).stdout
-        for busid in parse_export_busids(output):
-            desired[f"{address}/{busid}"] = address
+        for busid, vidpid in parse_export_devices(output).items():
+            if vidpid in allowed:
+                desired[f"{address}/{busid}"] = address
 
     current = parse_imported_ports(
         _run(["usbip", "port"], timeout=15, check=False).stdout
@@ -373,7 +392,8 @@ def reconcile(config: dict, agent: Any) -> dict:
     sources = importer.get("sources") if isinstance(importer.get("sources"), list) else []
     import_enabled = bool(sources)
 
-    if not export_enabled and not import_enabled and not state["bound"] and not state["attached"]:
+    if (not export_enabled and not import_enabled and not state["bound"]
+            and not state["attached"] and not _bound_busids()):
         if shutil.which("systemctl"):
             _stop_usbip_service()
         if shutil.which("nft"):
