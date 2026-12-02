@@ -395,6 +395,12 @@ fi
 # hub does not log a `reimaged` event for a box that was only updated. The agent
 # mints a new one at first start when the lines are absent (always, on reset).
 INSTALL_UUID_LINES=""
+# AGENT_ID_ASSIGNED is the tenant-prefixed id the hub pushed (SET_AGENT_ID). Keep it
+# across a re-install, unless the operator pins a new --id or resets the identity.
+ASSIGNED_ID_LINE=""
+if [ "$RESET_IDENTITY" != "1" ] && [ "$AGENT_ID_PINNED" != "1" ] && [ -f "$INSTALL_DIR/.env" ]; then
+    ASSIGNED_ID_LINE=$(grep -E "^AGENT_ID_ASSIGNED=" "$INSTALL_DIR/.env" || true)
+fi
 if [ "$RESET_IDENTITY" = "1" ]; then
     echo "Resetting identity (--reset-identity): AGENT_SECRET and INSTALL_UUID are not preserved. Use --id (or rename the host) so this agent does not reuse the original's id."
 elif [ -f "$INSTALL_DIR/.env" ]; then
@@ -408,6 +414,7 @@ AGENT_SECRET=$FINAL_SECRET
 ONBOARDING_PSK=$FINAL_PSK
 TENANT_HINT=$FINAL_TENANT_HINT
 ${INSTALL_UUID_LINES}
+${ASSIGNED_ID_LINE}
 EOF
 
 # ── Systemd service ───────────────────────────────────────────────────────────
