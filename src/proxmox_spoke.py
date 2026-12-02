@@ -110,6 +110,21 @@ class ProxmoxSpoke(BaseSpoke):
         # vnc_sessions), so SHELL_IN/RESIZE/DISCONNECT route to the owning agent.
         self.shell_sessions: Dict[str, str] = {}
 
+    @staticmethod
+    def _deep_merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+        """Recursively merge *override* into *base*.
+
+        Non-dict leaves (including lists and booleans) from *override* replace
+        the corresponding value in *base*.  Nested dicts are merged recursively.
+        """
+        result = dict(base)
+        for key, value in override.items():
+            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+                result[key] = ProxmoxSpoke._deep_merge_dicts(result[key], value)
+            else:
+                result[key] = value
+        return result
+
     async def handle_command(self, command_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Route a Hub command to the right agent or handle spoke-local (GET_VERSION/UPDATE_CONFIG)."""
         # Commands are matched case-insensitively.
@@ -165,9 +180,15 @@ class ProxmoxSpoke(BaseSpoke):
             cfg = data.get("config", {})
             if not agent_id:
                 return {"status": "ERROR", "message": "Missing agent_id"}
-            # Persist so config is re-pushed on reconnect
+            if not isinstance(cfg, dict):
+                return {"status": "ERROR", "message": "config must be an object"}
+            # Persist so config is re-pushed on reconnect — deep-merge so
+            # partial updates (runtime keys only) do not drop sibling keys.
+            existing = self.agent_configs.get(agent_id)
+            if isinstance(existing, dict):
+                cfg = self._deep_merge_dicts(existing, cfg)
             self.agent_configs[agent_id] = cfg
-            # Send it now if the control plane is available.
+            # Send the full merged config to the agent.
             if self.control_plane:
                 return await self.control_plane.send_to_agent("UPDATE_CONFIG", cfg, agent_id=agent_id)
             return {"status": "ERROR", "message": "Agent not connected"}
@@ -662,11 +683,13 @@ class ProxmoxSpoke(BaseSpoke):
             agents.append({
                 "agent_id":      aid,
                 "hostname":      info.get("hostname", aid),
+                "remote_ip":     info.get("remote_ip", ""),
                 "cluster_name":  info.get("cluster_name", aid),
                 "last_seen":     info.get("last_seen", 0),
                 "nodes":         info.get("nodes", []),
                 "vm_count":      len(info.get("vms", [])),
                 "agent_metrics": info.get("agent_metrics", {}),
+                "remote_usb":    info.get("remote_usb", {}),
                 "version":       info.get("version", "unknown"),
                 "status":        "connected",
             })

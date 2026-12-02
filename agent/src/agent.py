@@ -65,6 +65,7 @@ from . import host_tuning
 from . import cs_sim
 from . import watchdogs
 from . import usb_provision
+from . import remote_usb
 from . import usb_diagnostics
 from . import guest_watchdog
 from . import pve_cmds
@@ -542,6 +543,9 @@ class ProxmoxAgent:
         # this before acting so it never provisions on a stale cached toggle — e.g.
         # auto-prov turned OFF while this spoke was down (the cache still says ON).
         self._cs_config_synced: bool = False
+        # Remote USB only acts after the hub confirms its current pairing.
+        self._remote_usb_config_synced: bool = False
+        self._remote_usb_status: Dict[str, Any] = {"status": "waiting_for_hub_config"}
         self.signer = MessageSigner(self.secret or "")
         self.hostname = socket.gethostname()
         self.agent_type = "pxmx-agent"
@@ -2238,6 +2242,7 @@ class ProxmoxAgent:
         # Start the self-update and systemd watchdog loops.
         asyncio.create_task(self._update_check_loop())
         asyncio.create_task(self._sd_watchdog_loop())
+        asyncio.create_task(remote_usb.run_loop(self))
         # Host tuning, re-asserted on every start. The installer applies the
         # same settings, but an installer-only change reaches NEW hosts and
         # silently skips every deployed one -- which is how a setting ends up
@@ -2574,6 +2579,8 @@ class ProxmoxAgent:
                         # The spoke has now told us the cs setting.
                         if "client_simulation" in (data or {}):
                             self._cs_config_synced = True
+                        if "remote_usb" in (data or {}):
+                            self._remote_usb_config_synced = True
                         # Turn client simulation on or off if it changed.
                         new_cs = bool((self.config.get("client_simulation") or {}).get("enabled"))
                         if old_cs != new_cs:
@@ -3540,6 +3547,7 @@ class ProxmoxAgent:
                             # page shows a real version instead of "unknown".
                             # `version` is computed at module load (get_version).
                             "agent_version": version,
+                            "remote_usb": self._remote_usb_status,
                         },
                     },
                 }

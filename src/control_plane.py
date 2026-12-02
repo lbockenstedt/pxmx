@@ -175,11 +175,13 @@ class PxmxControlPlane(AgentHostingControlPlane):
                 "agents": {
                     aid: {
                         "hostname":      info.get("hostname", aid),
+                        "remote_ip":     info.get("remote_ip", ""),
                         "cluster_name":  info.get("cluster_name", aid),
                         "last_seen":     info.get("last_seen", 0),
                         "nodes":         info.get("nodes", []),
                         "vms":           info.get("vms", []),
                         "agent_metrics": info.get("agent_metrics", {}),
+                        "remote_usb":    info.get("remote_usb", {}),
                     }
                     for aid, info in self.connected_agents.items()
                 },

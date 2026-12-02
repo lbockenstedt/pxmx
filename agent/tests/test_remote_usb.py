@@ -1,0 +1,202 @@
+"""Pure parsing and network-policy tests for the Remote USB agent."""
+
+import pytest
+
+from src import remote_usb
+
+
+def test_private_ipv4_accepts_only_rfc1918_hosts():
+    """Reject USB/IP endpoints outside private IPv4 space."""
+    assert remote_usb._private_ipv4("172.16.4.20") == "172.16.4.20"
+    with pytest.raises(ValueError, match="RFC1918"):
+        remote_usb._private_ipv4("8.8.8.8")
+    with pytest.raises(ValueError, match="RFC1918"):
+        remote_usb._private_ipv4("2001:db8::1")
+
+
+def test_export_list_parses_linux_usbip_remote_listing():
+    """Read exported bus IDs from the format emitted by usbip list --remote."""
+    output = (
+        "Exportable USB devices\n"
+        "======================\n"
+        " - 172.16.4.10\n"
+        "        1-2: Realtek Wireless Adapter\n"
+        "        2-1.3: Other USB Device\n"
+        "        malformed: ignored\n"
+    )
+    assert remote_usb.parse_export_busids(output) == {"1-2", "2-1.3"}
+
+
+def test_importer_attaches_remote_busids_from_linux_usbip_listing(monkeypatch):
+    """Attach exported devices reported in the real usbip remote-list format."""
+    import subprocess
+
+    attached = False
+
+    def fake_run(argv, **kwargs):
+        nonlocal attached
+        if argv[:3] == ["usbip", "list", "-r"]:
+            output = (
+                "Exportable USB devices\n"
+                "======================\n"
+                " - 172.16.4.10\n"
+                "        1-2: Certified USB adapter\n"
+            )
+        elif argv[:2] == ["usbip", "port"]:
+            output = (
+                "Port 00: <Port in Use> at High Speed(480Mbps)\n"
+                "    Remote host: 172.16.4.10\n"
+                "    Remote busid: 1-2\n"
+            ) if attached else ""
+        elif argv[:2] == ["usbip", "attach"]:
+            attached = True
+            output = ""
+        else:
+            output = ""
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    count, state = remote_usb._reconcile_importer(
+        [{"address": "172.16.4.10", "vidpids": ["0bda:8176"]}],
+        {"attached": {}},
+    )
+    assert count == 1
+    assert state["attached"] == {"172.16.4.10/1-2": 0}
+
+
+def test_importer_failure_does_not_disable_local_exporter(monkeypatch, tmp_path):
+    """A remote importer outage must not revoke this node's working exports."""
+    state = {"bound": ["1-2"], "attached": {}}
+    monkeypatch.setattr(remote_usb, "_STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: dict(state))
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(
+        remote_usb, "_reconcile_exporter",
+        lambda config, agent, current: (1, current),
+    )
+    monkeypatch.setattr(
+        remote_usb, "_reconcile_importer",
+        lambda sources, current: (_ for _ in ()).throw(RuntimeError("peer offline")),
+    )
+    monkeypatch.setattr(remote_usb, "_save_state", lambda current: None)
+    monkeypatch.setattr(remote_usb, "_disable_exporter", lambda current: pytest.fail(
+        "importer failure must not disable the exporter"
+    ))
+
+    status = remote_usb.reconcile(
+        {
+            "exporter": {
+                "enabled": True,
+                "address": "172.16.4.10",
+                "allowed_clients": ["172.16.4.20"],
+                "vidpids": ["0bda:8176"],
+            },
+            "importer": {"sources": [{"address": "172.16.4.30", "vidpids": ["0bda:8176"]}]},
+        },
+        object(),
+    )
+    assert status["status"] == "partial"
+    assert status["exporter_status"] == "active"
+    assert status["importer_status"] == "error"
+    assert status["exported"] == 1
+
+
+def test_imported_ports_map_remote_busids_to_vhci_ports():
+    """Map each kernel vhci port to the corresponding remote source."""
+    output = (
+        "Imported USB devices\n"
+        "====================\n"
+        "Port 00: <Port in Use> at High Speed(480Mbps)\n"
+        "    Remote host: 172.16.4.10\n"
+        "    Remote busid: 1-2\n"
+    )
+    assert remote_usb.parse_imported_ports(output) == {
+        "172.16.4.10/1-2": 0,
+    }
+
+
+def test_firewall_only_accepts_exact_paired_private_peer():
+    """Keep the USB/IP port closed except for the configured peer pair."""
+    rules = remote_usb.firewall_rules("172.16.4.10", ["172.16.4.20"])
+    assert "ip daddr 172.16.4.10 tcp dport 3240 ip saddr 172.16.4.20 accept" in rules
+    assert rules.rstrip().endswith("tcp dport 3240 drop")
+    with pytest.raises(ValueError, match="RFC1918"):
+        remote_usb.firewall_rules("172.16.4.10", ["8.8.8.8"])
+
+
+def test_qemu_usb_reservations_cover_bus_and_vidpid_assignments():
+    """Recognize bus-specific and VID:PID-based VM passthrough reservations."""
+    busids, vidpids = remote_usb.parse_qemu_usb_reservations([
+        "usb0: host=1-2,usb3=1\nusb1: host=0bda:8176\n",
+    ])
+    assert busids == {"1-2"}
+    assert vidpids == {"0bda:8176"}
+
+
+def test_exporter_rebinds_after_restart_and_unbinds_unapproved_exports(monkeypatch):
+    """Reconcile against live kernel bindings, not stale state or manual exports."""
+    commands = []
+    monkeypatch.setattr(remote_usb, "_apply_firewall", lambda *_: None)
+    monkeypatch.setattr(remote_usb, "_assigned_busids", lambda _agent: set())
+    monkeypatch.setattr(remote_usb, "_qemu_reservations", lambda: (set(), set()))
+    monkeypatch.setattr(
+        remote_usb, "_present_allowlisted",
+        lambda *_: {"1-2"},
+    )
+    monkeypatch.setattr(remote_usb, "_usbip_service", lambda: None)
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: {"2-1"})
+    monkeypatch.setattr(remote_usb, "_run", lambda argv, **_: commands.append(argv))
+
+    count, state = remote_usb._reconcile_exporter(
+        {
+            "address": "172.16.4.10",
+            "allowed_clients": ["172.16.4.20"],
+            "vidpids": ["0bda:8176"],
+        },
+        object(),
+        {"bound": ["1-2"]},
+    )
+
+    assert count == 1
+    assert state["bound"] == ["1-2"]
+    assert ["usbip", "unbind", "-b", "2-1"] in commands
+    assert ["usbip", "bind", "-b", "1-2"] in commands
+
+
+def test_active_remote_usb_requires_matching_tenant_scope():
+    """Block stale Remote USB settings after an agent changes tenants."""
+    from types import SimpleNamespace
+
+    config = {
+        "owner_tenant_id": "Acme",
+        "importer": {"sources": [{"address": "172.16.4.10"}]},
+    }
+    agent = SimpleNamespace(config={
+        "client_simulation": {"enabled": True, "tenant_id": " acme "},
+    })
+    assert remote_usb._tenant_scope_error(config, agent) is None
+    agent.config["client_simulation"]["tenant_id"] = "other"
+    assert "tenant" in remote_usb._tenant_scope_error(config, agent)
+
+
+def test_importer_requires_client_simulation_to_remain_enabled():
+    """Do not keep a remote USB attachment on a non-CS agent."""
+    from types import SimpleNamespace
+
+    config = {
+        "owner_tenant_id": "acme",
+        "importer": {"sources": [{"address": "172.16.4.10"}]},
+    }
+    agent = SimpleNamespace(config={
+        "client_simulation": {"enabled": False, "tenant_id": "acme"},
+    })
+    assert "Client Simulation" in remote_usb._tenant_scope_error(config, agent)
+
+
+def test_inactive_remote_usb_does_not_require_a_tenant_binding():
+    """Allow a fully unpaired agent to start without stale ownership metadata."""
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(config={"client_simulation": {}})
+    assert remote_usb._tenant_scope_error({}, agent) is None
+
