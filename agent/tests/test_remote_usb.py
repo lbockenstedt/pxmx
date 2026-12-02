@@ -520,8 +520,9 @@ def test_imported_ports_raises_on_nonzero_usbip_port_exit(monkeypatch):
 
 
 def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypatch):
-    """Post-detach usbip port failure must raise and retain last verified mapping."""
-    live = {"172.16.4.10/1-2": 1}
+    """Post-detach usbip port failure must raise and retain pre-detach verified mapping."""
+    # A stale import (not in desired) must be preserved in state when post-detach read fails.
+    live = {"172.16.4.20/1-2": 1}
     # First call returns the live mapping; second call (post-detach) fails.
     call_count = [0]
 
@@ -548,7 +549,7 @@ def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypa
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(remote_usb, "_run", fake_run)
-    state = {"attached": {"172.16.4.10/1-2": 1}}
+    state = {"attached": {"172.16.4.20/1-2": 1}}
 
     with pytest.raises(RuntimeError, match="usbip port returned 1"):
         remote_usb._reconcile_importer(
@@ -556,6 +557,37 @@ def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypa
             state,
         )
 
-    # state retains the last verified live mapping despite the failed read
-    assert state["attached"] == {"172.16.4.10/1-2": 1}
+    # state retains the pre-detach verified mapping despite the failed read
+    assert state["attached"] == {"172.16.4.20/1-2": 1}
+
+
+def test_reconcile_importer_preserves_state_on_source_discovery_cleanup_failure(monkeypatch):
+    """Source discovery failure with post-cleanup reread failure retains initial live mapping."""
+    live = {"172.16.4.20/1-2": 1}
+    call_count = [0]
+
+    def fake_imported_ports():
+        call_count[0] += 1
+        if call_count[0] == 1:
+            return dict(live)
+        raise RuntimeError("usbip port returned 1: device error")
+
+    monkeypatch.setattr(remote_usb, "_imported_ports", fake_imported_ports)
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["usbip", "list", "-r"]:
+            raise RuntimeError("peer offline")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    state = {"attached": {"172.16.4.20/1-2": 1}}
+
+    with pytest.raises(RuntimeError, match="usbip port returned 1"):
+        remote_usb._reconcile_importer(
+            [{"address": "172.16.4.10", "vidpids": ["0bda:8176"]}],
+            state,
+        )
+
+    # state retains the initial verified mapping despite the failed cleanup reread
+    assert state["attached"] == {"172.16.4.20/1-2": 1}
 

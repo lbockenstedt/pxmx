@@ -135,10 +135,11 @@ def parse_imported_ports(output: str) -> dict[str, int]:
 
 def _imported_ports() -> dict[str, int]:
     """Return currently imported USB/IP ports from the live kernel view."""
-    result = _run(["usbip", "port"], timeout=15)
+    result = _run(["usbip", "port"], timeout=15, check=False)
     if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
         raise RuntimeError(
-            "usbip port returned %d: %s" % (result.returncode, result.stderr.strip())
+            "usbip port returned %d: %s" % (result.returncode, detail)
         )
     return parse_imported_ports(result.stdout)
 
@@ -406,7 +407,11 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
                 logger.warning(
                     "Remote USB fail-closed detach failed for port %s: %s",
                     port, detach_exc)
-        remaining = _imported_ports()
+        try:
+            remaining = _imported_ports()
+        except Exception:
+            state["attached"] = dict(current)
+            raise
         state["attached"] = dict(remaining)
         if remaining:
             raise RuntimeError(
@@ -415,6 +420,7 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
         raise
 
     # Live kernel state also recovers stale attachments when the state file is lost.
+    pre_detach = dict(current)
     for key, port in list(current.items()):
         if key not in desired:
             try:
@@ -429,7 +435,7 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
     try:
         remaining = _imported_ports()
     except Exception:
-        state["attached"] = dict(current)
+        state["attached"] = pre_detach
         raise
     stale_live = {k for k in remaining if k not in desired}
     if stale_live:
