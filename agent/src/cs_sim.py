@@ -579,6 +579,11 @@ async def _reclone_vm_core(agent, vid: int, source_vmid: Any = None,
     # Fail if there is neither a present USB bus nor a PCI controller.
     if not pci and (not bus or not os.path.isdir(f"/sys/bus/usb/devices/{bus}")):
         return _fail(f"no present USB bus or PCI passthrough for VM {vid}", bus)
+    if not pci:
+        try:
+            await usb_provision._require_local_usb(bus)
+        except RuntimeError as exc:
+            return _fail(str(exc), bus)
 
     # Which image this VM used, and the configured template for that image.
     state = usb_provision.load_usb_state()
@@ -653,6 +658,7 @@ async def _rebuild_vm(agent, vid, template, image_num, usb_cfg, bus, pci,
         if pci:
             await pve_cmds.qm_set(vid, "-hostpci0", f"{pci},pcie=1", protected=prot)
         else:
+            await usb_provision._require_local_usb(bus)
             await pve_cmds.qm_set(vid, "-usb0", f"host={bus}", protected=prot)
         # Put the NIC on the configured VLAN bridge, if any.
         vlan = usb_cfg.get("vlan_nic")
@@ -662,6 +668,8 @@ async def _rebuild_vm(agent, vid, template, image_num, usb_cfg, bus, pci,
         # Start the new VM.
         phase = "starting"
         await _prog("starting", 60)
+        if not pci:
+            await usb_provision._require_local_usb(bus)
         await pve_cmds.qm_start(vid, prot)
     # Pass cancellation through; any other failure reports the phase it hit.
     except asyncio.CancelledError:
