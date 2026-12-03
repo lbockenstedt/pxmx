@@ -175,11 +175,13 @@ class PxmxControlPlane(AgentHostingControlPlane):
                 "agents": {
                     aid: {
                         "hostname":      info.get("hostname", aid),
+                        "remote_ip":     info.get("remote_ip", ""),
                         "cluster_name":  info.get("cluster_name", aid),
                         "last_seen":     info.get("last_seen", 0),
                         "nodes":         info.get("nodes", []),
                         "vms":           info.get("vms", []),
                         "agent_metrics": info.get("agent_metrics", {}),
+                        "remote_usb":    info.get("remote_usb", {}),
                     }
                     for aid, info in self.connected_agents.items()
                 },
@@ -223,11 +225,13 @@ class PxmxControlPlane(AgentHostingControlPlane):
         (served by ProxmoxSpoke for fast UI reads)."""
         # Update the agent's in-memory record when we are tracking it.
         if rec is not None:
-            # Copy cluster name, node list, VM list and agent metrics out of the telemetry payload.
+            # Copy cluster, VM and agent telemetry into the roster record.
             rec["cluster_name"] = data.get("cluster_name", agent_id)
             rec["nodes"]        = data.get("nodes", {}).get("nodes", [])
             rec["vms"]          = data.get("vms", {}).get("vms", [])
             rec["agent_metrics"] = data.get("metrics", {})
+            remote_usb = data.get("remote_usb")
+            rec["remote_usb"] = remote_usb if isinstance(remote_usb, dict) else {}
             # Distinct from "last_seen" (also bumped by plain AGENT_HEARTBEATs,
             # which carry no nodes/vms) — this marks exactly when THIS agent's
             # nodes/vms snapshot was taken, so the hub's cross-agent aggregator
