@@ -43,6 +43,34 @@ except ImportError:
 logger = logging.getLogger("ProxmoxSpoke")
 
 
+def _filter_stale_remote_usb_config(current: dict, incoming: dict) -> dict:
+    """Drop unversioned or stale USB state without losing unrelated config."""
+    # Validate the incoming config and inspect the saved revision.
+    if not isinstance(incoming, dict):
+        raise ValueError("Agent config must be an object")
+    current_revision = current.get("remote_usb_revision")
+    valid_current = (
+        isinstance(current_revision, int)
+        and not isinstance(current_revision, bool)
+        and current_revision >= 0
+    )
+    # Prevent legacy partial updates from replacing an established USB pairing.
+    if "remote_usb_revision" not in incoming:
+        if valid_current and "remote_usb" in incoming:
+            return {key: value for key, value in incoming.items() if key != "remote_usb"}
+        return incoming
+    # Reject malformed and out-of-order revisions while preserving other keys.
+    revision = incoming.get("remote_usb_revision")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise ValueError("Remote USB config revision must be a non-negative integer")
+    if valid_current and revision < current_revision:
+        return {
+            key: value for key, value in incoming.items()
+            if key not in {"remote_usb", "remote_usb_revision"}
+        }
+    return incoming
+
+
 def _vm_destroy_cmd(vmid, kind: str) -> str:
     """``qm``/``pct destroy <vmid> --purge``, preferring the shared builder.
 
@@ -110,6 +138,21 @@ class ProxmoxSpoke(BaseSpoke):
         # vnc_sessions), so SHELL_IN/RESIZE/DISCONNECT route to the owning agent.
         self.shell_sessions: Dict[str, str] = {}
 
+    @staticmethod
+    def _deep_merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+        """Recursively merge *override* into *base*.
+
+        Non-dict leaves (including lists and booleans) from *override* replace
+        the corresponding value in *base*.  Nested dicts are merged recursively.
+        """
+        result = dict(base)
+        for key, value in override.items():
+            if key in result and isinstance(result[key], dict) and isinstance(value, dict):
+                result[key] = ProxmoxSpoke._deep_merge_dicts(result[key], value)
+            else:
+                result[key] = value
+        return result
+
     async def handle_command(self, command_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Route a Hub command to the right agent or handle spoke-local (GET_VERSION/UPDATE_CONFIG)."""
         # Commands are matched case-insensitively.
@@ -165,9 +208,20 @@ class ProxmoxSpoke(BaseSpoke):
             cfg = data.get("config", {})
             if not agent_id:
                 return {"status": "ERROR", "message": "Missing agent_id"}
-            # Persist so config is re-pushed on reconnect
+            if not isinstance(cfg, dict):
+                return {"status": "ERROR", "message": "config must be an object"}
+            # Persist so config is re-pushed on reconnect — deep-merge so
+            # partial updates (runtime keys only) do not drop sibling keys.
+            existing = self.agent_configs.get(agent_id)
+            try:
+                cfg = _filter_stale_remote_usb_config(
+                    existing if isinstance(existing, dict) else {}, cfg)
+            except ValueError as exc:
+                return {"status": "ERROR", "message": str(exc)}
+            if isinstance(existing, dict):
+                cfg = self._deep_merge_dicts(existing, cfg)
             self.agent_configs[agent_id] = cfg
-            # Send it now if the control plane is available.
+            # Send the full merged config to the agent.
             if self.control_plane:
                 return await self.control_plane.send_to_agent("UPDATE_CONFIG", cfg, agent_id=agent_id)
             return {"status": "ERROR", "message": "Agent not connected"}
@@ -662,11 +716,13 @@ class ProxmoxSpoke(BaseSpoke):
             agents.append({
                 "agent_id":      aid,
                 "hostname":      info.get("hostname", aid),
+                "remote_ip":     info.get("remote_ip", ""),
                 "cluster_name":  info.get("cluster_name", aid),
                 "last_seen":     info.get("last_seen", 0),
                 "nodes":         info.get("nodes", []),
                 "vm_count":      len(info.get("vms", [])),
                 "agent_metrics": info.get("agent_metrics", {}),
+                "remote_usb":    info.get("remote_usb", {}),
                 "version":       info.get("version", "unknown"),
                 "status":        "connected",
             })
