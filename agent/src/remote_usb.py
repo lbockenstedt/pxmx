@@ -613,6 +613,13 @@ async def run_loop(agent: Any) -> None:
                 agent._remote_usb_status = await asyncio.to_thread(
                     reconcile, usb_config, agent
                 )
+                failures = dict(getattr(agent, "_remote_usb_teardown_failures", {}))
+                if failures:
+                    agent._remote_usb_status.update({
+                        "status": "partial",
+                        "message": "Local Client-Sim VM teardown failed; retrying",
+                        "local_vm_teardown_failures": failures,
+                    })
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

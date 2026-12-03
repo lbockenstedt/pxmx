@@ -2414,9 +2414,10 @@ async def _require_local_usb(bus: str) -> None:
 
 
 async def _teardown_exported_usb_vms(agent) -> List[int]:
-    """Destroy only mutable local CS guests whose actual USB config is exported."""
+    """Retire exported-bus guests, reporting failures without starving other work."""
     from . import cs_guard, cs_sim, pve_cmds
     from .remote_usb import _bound_busids, parse_qemu_usb_reservations
+    agent._remote_usb_teardown_failures = {}
     exported = await asyncio.to_thread(_bound_busids)
     if not exported or not getattr(agent, "cs_enabled", False):
         return []
@@ -2426,25 +2427,28 @@ async def _teardown_exported_usb_vms(agent) -> List[int]:
     for vid in await pve_cmds.list_qemu_vmids():
         if not cs_guard.is_sim_vm(vid, protected):
             continue
-        async with cs_sim._vm_lock(agent, vid):
-            cfg = await pve_cmds.qm_config(vid)
-            if str(cfg.get("template", 0)) == "1":
-                continue
-            busids, _ = parse_qemu_usb_reservations([
-                "\n".join(f"{key}: {value}" for key, value in cfg.items())
-            ])
-            conflicts = busids & exported & await asyncio.to_thread(_bound_busids)
-            if not conflicts:
-                continue
-            bus = sorted(conflicts)[0]
-            logger.warning("remote USB: tearing down local CS VM %s: bus %s is exported",
-                           vid, bus)
-            result = await cs_sim.destroy_vm(agent, vid, bus=bus, protected=protected)
-            if not result.get("ok"):
-                raise RuntimeError(
-                    f"remote USB teardown of VM {vid} failed: "
-                    f"{result.get('reason') or 'destroy did not complete'}")
-            torn_down.append(vid)
+        try:
+            async with cs_sim._vm_lock(agent, vid):
+                cfg = await pve_cmds.qm_config(vid)
+                if str(cfg.get("template", 0)) == "1":
+                    continue
+                busids, _ = parse_qemu_usb_reservations([
+                    "\n".join(f"{key}: {value}" for key, value in cfg.items())
+                ])
+                conflicts = busids & exported & await asyncio.to_thread(_bound_busids)
+                if not conflicts:
+                    continue
+                bus = sorted(conflicts)[0]
+                logger.warning("remote USB: tearing down local CS VM %s: bus %s is exported",
+                               vid, bus)
+                result = await cs_sim.destroy_vm(agent, vid, bus=bus, protected=protected)
+                if not result.get("ok"):
+                    raise RuntimeError(result.get("reason") or "destroy did not complete")
+                torn_down.append(vid)
+        except (pve_cmds.PveError, cs_guard.GuardError, RuntimeError, OSError) as exc:
+            agent._remote_usb_teardown_failures[str(vid)] = str(exc)
+            logger.warning("remote USB teardown of VM %s failed; retrying next pass: %s",
+                           vid, exc)
     return torn_down
 
 
@@ -2953,7 +2957,7 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     global _prov_run, _provision_reason, _provision_cfg_snapshot, \
         _provision_loop_last_run, _auto_provision_on
     # Local import to avoid an import cycle.
-    from . import pve_cmds  # local to avoid a top-level import cycle
+    from . import pve_cmds, remote_usb  # local to avoid a top-level import cycle
     # Settings and the certified dongle list.
     cs_cfg = agent.config.get("client_simulation") or {}
     usb_cfg = cs_cfg.get("usb_config") or {}
@@ -2971,9 +2975,6 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
         _provision_reason = "template refresh in progress"
         return {"provisioned": 0, "torn_down": 0, "reason": _provision_reason}
 
-    # Export ownership wins even with auto-provision off or no clone templates.
-    exported_torn_down = await _teardown_exported_usb_vms(agent)
-
     # Safety resource delete gate runs FIRST, before the provisioning
     # preconditions (dongle_vidpids / templates) below — a provisioning config
     # gap must NEVER disable the CPU/mem shed. Only when auto-provision is on.
@@ -2982,6 +2983,9 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     ap_on = _toggle_on(usb_cfg)
     _auto_provision_on = ap_on
     _early_shed = await _run_delete_gate(agent, usb_cfg) if ap_on else None
+
+    # Export cleanup cannot starve the safety shed or require clone prerequisites.
+    exported_torn_down = await _teardown_exported_usb_vms(agent)
 
     # No dongles configured: nothing to provision.
     if not dongle_vidpids:
@@ -3089,6 +3093,7 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     existing = set(await pve_cmds.list_all_vmids())
     present = await asyncio.to_thread(
         scan_present_dongles, dongle_vidpids, certified_types, include_exported=False)
+    exported_buses = await asyncio.to_thread(remote_usb._bound_busids)
     now = time.time()
 
     # 1. Reconcile: drop every tracked VM no longer on the host. Symmetric prune
@@ -3291,6 +3296,8 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     vidpid_by_bus = state.setdefault("vidpid_by_bus", {})
     # Follow dongles that moved to a new bus.
     for old_bus, vmid in list(state["bus_to_vmid"].items()):
+        if old_bus in exported_buses:
+            continue
         if old_bus in present:
             continue  # still on the same bus — nothing to migrate
         # Its vid:pid; skip if unknown.
@@ -3361,6 +3368,8 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
         from . import cs_sim  # deferred — cs_sim imports usb_provision
         # Check each assigned bus.
         for bus, vmid in list(state["bus_to_vmid"].items()):
+            if bus in exported_buses:
+                continue
             # Present: clear its missing timer.
             if bus in present:
                 state["missing_since"].pop(bus, None)

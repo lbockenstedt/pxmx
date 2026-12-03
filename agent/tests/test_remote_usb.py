@@ -7,19 +7,29 @@ import pytest
 from src import remote_usb
 
 
-@pytest.mark.parametrize("exported_count", [0, 10, 11])
-def test_local_provision_loop_clones_only_nonexported_dongles(monkeypatch, exported_count):
+@pytest.mark.parametrize("exported_count,failed_teardown", [
+    (0, False), (10, False), (11, False), (10, True),
+])
+def test_local_provision_loop_clones_only_nonexported_dongles(
+        monkeypatch, exported_count, failed_teardown):
     """Eleven physical dongles with ten exports produce exactly one local VM."""
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
-    from src import pve_cmds, usb_provision as up, usb_state_store
+
+    from src import pve_cmds, usb_state_store
+    from src import usb_provision as up
     buses = [f"1-{index}" for index in range(1, 12)]
     exported = set(buses[:exported_count])
     state = usb_state_store._new_usb_state()
+    if failed_teardown:
+        state["bus_to_vmid"]["1-1"] = "90001"
+        state["vmid_to_bus"]["90001"] = "1-1"
+        state["vidpid_by_bus"] = {"1-1": "0bda:8176"}
+        state["missing_since"]["1-1"] = 0
     agent = SimpleNamespace(config={"client_simulation": {"usb_config": {
         "vidpids": ["0bda:8176"], "usb_auto_provision": True,
-        "image1_template_id": 100,
+        "image1_template_id": 100, "missing_timeout": 1,
     }}}, cs_enabled=True, hostname="sim-01")
     monkeypatch.setattr(remote_usb, "_bound_busids", lambda: exported)
     monkeypatch.setattr(up.os, "listdir", lambda _: buses)
@@ -31,12 +41,12 @@ def test_local_provision_loop_clones_only_nonexported_dongles(monkeypatch, expor
     monkeypatch.setattr(up, "_prov_run", {"running": False, "items": []})
     monkeypatch.setattr(up, "load_usb_state", lambda: state)
     monkeypatch.setattr(up, "save_usb_state", Mock())
-    monkeypatch.setattr(up, "_read_quarantine", lambda: {})
+    monkeypatch.setattr(up, "_read_quarantine", dict)
     monkeypatch.setattr(up, "prune_ghost_vms", lambda _: False)
-    monkeypatch.setattr(up, "reconcile_bus_map", lambda: [])
+    monkeypatch.setattr(up, "reconcile_bus_map", list)
     monkeypatch.setattr(up, "_load_delete_gate_cooldown", lambda: 0)
-    monkeypatch.setattr(up.usb_resource_gate, "cpu_samples", lambda: [])
-    monkeypatch.setattr(up.usb_resource_gate, "mem_samples", lambda: [])
+    monkeypatch.setattr(up.usb_resource_gate, "cpu_samples", list)
+    monkeypatch.setattr(up.usb_resource_gate, "mem_samples", list)
     for name in ("_ensure_sim_pool", "reconcile_vm_configs",
                  "release_stale_assignments", "_run_post_prov_retry_queue",
                  "_run_post_prov_reboot_queue", "dongle_health_check_and_recover",
@@ -46,7 +56,13 @@ def test_local_provision_loop_clones_only_nonexported_dongles(monkeypatch, expor
     monkeypatch.setattr(up, "_resolve_template_vmid", AsyncMock(return_value=100))
     monkeypatch.setattr(up, "scan_dmesg_usb_errors", AsyncMock(return_value={}))
     monkeypatch.setattr(pve_cmds, "list_all_vmids", AsyncMock(return_value=[]))
-    monkeypatch.setattr(pve_cmds, "list_qemu_vmids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pve_cmds, "list_qemu_vmids",
+                        AsyncMock(return_value=[90001] if failed_teardown else []))
+    monkeypatch.setattr(pve_cmds, "qm_config",
+                        AsyncMock(return_value={"usb0": "host=1-1"}))
+    from src import cs_sim
+    destroy = AsyncMock(return_value={"ok": False, "reason": "disk busy"})
+    monkeypatch.setattr(cs_sim, "destroy_vm", destroy)
     clone = AsyncMock()
     monkeypatch.setattr(up, "_clone_and_provision", clone)
 
@@ -54,6 +70,11 @@ def test_local_provision_loop_clones_only_nonexported_dongles(monkeypatch, expor
 
     assert result["provisioned"] == 11 - exported_count
     assert {call.args[2] for call in clone.await_args_list} == set(buses) - exported
+    up._run_delete_gate.assert_awaited_once()
+    if failed_teardown:
+        assert state["vmid_to_bus"]["90001"] == "1-1"
+        assert agent._remote_usb_teardown_failures == {"90001": "disk busy"}
+        assert destroy.await_count == 1
 
 
 def test_export_teardown_runs_with_auto_provision_off_and_no_dongle_config(monkeypatch):
@@ -61,6 +82,7 @@ def test_export_teardown_runs_with_auto_provision_off_and_no_dongle_config(monke
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from src import usb_provision as up
     agent = SimpleNamespace(config={"client_simulation": {"usb_config": {
         "usb_auto_provision": False,
@@ -73,6 +95,25 @@ def test_export_teardown_runs_with_auto_provision_off_and_no_dongle_config(monke
 
     teardown.assert_awaited_once_with(agent)
     assert result["torn_down"] == 1
+
+
+def test_remote_usb_reports_pending_local_teardown_errors(monkeypatch):
+    """A healthy USB/IP role still reports local teardown failures explicitly."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    agent = SimpleNamespace(
+        config={}, _remote_usb_config_synced=True,
+        _remote_usb_teardown_failures={"90001": "disk busy"})
+    monkeypatch.setattr(remote_usb, "reconcile", lambda *args: {"status": "active"})
+    monkeypatch.setattr(remote_usb.asyncio, "sleep",
+                        AsyncMock(side_effect=asyncio.CancelledError))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(remote_usb.run_loop(agent))
+
+    assert agent._remote_usb_status["status"] == "partial"
+    assert agent._remote_usb_status["local_vm_teardown_failures"] == {"90001": "disk busy"}
 
 
 def test_exporter_keeps_live_exports_while_local_vm_cleanup_is_pending(monkeypatch):
@@ -92,6 +133,7 @@ def test_exporter_keeps_live_exports_while_local_vm_cleanup_is_pending(monkeypat
 def test_exporter_reserves_buses_while_local_clones_are_in_flight(monkeypatch):
     """A clone is reserved before its final on-disk USB assignment exists."""
     from types import SimpleNamespace
+
     from src import usb_provision
     monkeypatch.setattr(usb_provision, "load_usb_state",
                         lambda: {"bus_to_vmid": {"1-1": "90001"}})

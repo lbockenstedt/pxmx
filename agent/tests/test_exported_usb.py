@@ -62,19 +62,37 @@ def test_teardown_checks_actual_usb_config_and_preserves_protected_guests(teardo
         agent, 90001, bus="1-1", protected={90003})
 
 
-def test_teardown_failure_is_visible_and_retry_does_not_depend_on_saved_state(teardown_host):
+def test_teardown_failure_is_visible_and_retry_does_not_depend_on_saved_state(
+        teardown_host, caplog):
     """Even an orphaned failure remains retryable from its live QEMU config."""
     agent, destroy = teardown_host
     destroy.side_effect = [
         {"ok": False, "orphaned": True, "reason": "disk busy"}, {"ok": True},
     ]
 
-    with pytest.raises(RuntimeError, match="90001.*disk busy"):
-        asyncio.run(up._teardown_exported_usb_vms(agent))
+    assert asyncio.run(up._teardown_exported_usb_vms(agent)) == []
+    assert agent._remote_usb_teardown_failures == {"90001": "disk busy"}
+    assert "retrying next pass" in caplog.text
     assert asyncio.run(up._teardown_exported_usb_vms(agent)) == [90001]
-
+    assert agent._remote_usb_teardown_failures == {}
     assert destroy.await_count == 2
     assert pve_cmds.list_qemu_vmids.await_count == 2
+
+
+def test_failed_teardown_does_not_prevent_other_exported_guests_being_removed(
+        teardown_host, monkeypatch):
+    """One locked VM cannot prevent another conflicting VM from being retired."""
+    agent, destroy = teardown_host
+    monkeypatch.setattr(
+        pve_cmds, "qm_config", AsyncMock(return_value={"usb0": "host=1-1"}))
+    monkeypatch.setattr(
+        pve_cmds, "list_qemu_vmids", AsyncMock(return_value=[90001, 90002]))
+    destroy.side_effect = [{"ok": False, "reason": "VM is locked"}, {"ok": True}]
+
+    assert asyncio.run(up._teardown_exported_usb_vms(agent)) == [90002]
+
+    assert agent._remote_usb_teardown_failures == {"90001": "VM is locked"}
+    assert destroy.await_count == 2
 
 
 @pytest.mark.parametrize("enabled,exports", [(True, set()), (False, {"1-1"})])
