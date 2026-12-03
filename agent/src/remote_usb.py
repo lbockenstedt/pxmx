@@ -107,24 +107,32 @@ def parse_export_devices(output: str) -> dict[str, str]:
     return devices
 
 
-def parse_imported_ports(output: str) -> dict[str, int]:
-    """Parse usbip's imported-port listing into remote-address/busid mappings."""
+def parse_imported_ports(output: str, *,
+                         vidpids: dict[str, str] | None = None) -> dict[str, int]:
+    """Parse ports and optionally collect live VID:PIDs from the same snapshot."""
     ports: dict[str, int] = {}
     current_port = None
     current_address = None
     current_busid = None
+    current_vidpid = None
     for line in (output or "").splitlines():
         match = _PORT_RE.match(line)
         if match:
             # Finish the previous complete record before moving to this port.
             if current_port is not None and current_address and current_busid:
-                ports[f"{current_address}/{current_busid}"] = current_port
+                key = f"{current_address}/{current_busid}"
+                ports[key] = current_port
+                if vidpids is not None and current_vidpid:
+                    vidpids[key] = current_vidpid
             current_port = int(match.group(1))
             current_address = None
             current_busid = None
+            current_vidpid = None
             continue
         if current_port is None:
             continue
+        if product := _REMOTE_VIDPID_RE.search(line):
+            current_vidpid = product.group(1).lower()
         if "Remote host:" in line:
             current_address = line.split("Remote host:", 1)[1].strip()
         elif "Remote busid:" in line:
@@ -133,12 +141,15 @@ def parse_imported_ports(output: str) -> dict[str, int]:
             current_address, current_busid = match.groups()
     # Include the final record, which has no following port marker.
     if current_port is not None and current_address and current_busid:
-        ports[f"{current_address}/{current_busid}"] = current_port
+        key = f"{current_address}/{current_busid}"
+        ports[key] = current_port
+        if vidpids is not None and current_vidpid:
+            vidpids[key] = current_vidpid
     return ports
 
 
-def _imported_ports() -> dict[str, int]:
-    """Return currently imported USB/IP ports from the live kernel view."""
+def _imported_ports(*, vidpids: dict[str, str] | None = None) -> dict[str, int]:
+    """Return live ports, optionally collecting their device certificate IDs."""
     result = _run(["usbip", "port"], timeout=15, check=False)
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
@@ -147,7 +158,26 @@ def _imported_ports() -> dict[str, int]:
         raise RuntimeError(
             "usbip port returned %d: %s" % (result.returncode, detail)
         )
-    return parse_imported_ports(result.stdout)
+    return parse_imported_ports(result.stdout, vidpids=vidpids)
+
+
+def _wait_for_import(key: str) -> dict[str, int]:
+    """Allow bounded kernel enumeration before rejecting a successful attach."""
+    deadline = time.monotonic() + 5
+    detail = ""
+    while True:
+        try:
+            current = _imported_ports()
+        except RuntimeError as exc:
+            detail = str(exc)
+        else:
+            if key in current:
+                return current
+            detail = "device not yet present in usbip port"
+        # A successful attach precedes asynchronous VHCI device enumeration.
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"usbip attach verification failed for {key}: {detail}")
+        time.sleep(0.25)
 
 
 def parse_qemu_usb_reservations(contents: list[str]) -> tuple[set[str], set[str]]:
@@ -398,7 +428,8 @@ def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dic
 def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
     """Attach certified remote USB devices and detach stale manager-owned ports."""
     desired: dict[str, str] = {}
-    current = _imported_ports()
+    live_vidpids: dict[str, str] = {}
+    current = _imported_ports(vidpids=live_vidpids)
     attached = dict(state.get("attached") or {})
     # Restrict remote candidates to VID:PIDs in the platform-certified list.
     try:
@@ -407,6 +438,11 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
             allowed = _vidpids(source.get("vidpids"))
             if not allowed:
                 continue
+            # usbipd omits in-use devices from list -r; certify live imports too.
+            for key in current:
+                if (key.rsplit("/", 1)[0] == address
+                        and live_vidpids.get(key) in allowed):
+                    desired[key] = address
             output = _run(["usbip", "list", "-r", address], timeout=20).stdout
             for busid, vidpid in parse_export_devices(output).items():
                 if vidpid in allowed:
@@ -473,9 +509,7 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
         if not _BUSID_RE.fullmatch(busid):
             continue
         _run(["usbip", "attach", "-r", address, "-b", busid], timeout=30)
-        current = _imported_ports()
-        if key not in current:
-            raise RuntimeError(f"usbip attach returned without importing {key}")
+        current = _wait_for_import(key)
         attached[key] = current[key]
     state["attached"] = attached
     return len(attached), state
