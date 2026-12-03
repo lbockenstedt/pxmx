@@ -253,24 +253,23 @@ def test_importer_detaches_existing_devices_when_any_source_is_unreachable(monke
     commands = []
 
     def fake_run(argv, **kwargs):
+        """Report a certified busy import, then fail discovery on the other source."""
         commands.append(argv)
+        if argv[:2] == ["usbip", "port"]:
+            output = _import_listing({
+                key: ("0bda:8176", port) for key, port in current.items()
+            })
+            return subprocess.CompletedProcess(argv, 0, output, "")
         if argv[:3] == ["usbip", "list", "-r"]:
             if argv[3] == "172.16.4.11":
                 raise RuntimeError("peer offline")
-            return subprocess.CompletedProcess(
-                argv, 0,
-                "Exportable USB devices\n"
-                " - 172.16.4.10\n"
-                "    1-2: Certified USB adapter (0bda:8176)\n",
-                "",
-            )
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[:3] == ["usbip", "detach", "-p"]:
             port = int(argv[3])
             current.pop(next(key for key, value in current.items() if value == port), None)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(remote_usb, "_run", fake_run)
-    monkeypatch.setattr(remote_usb, "_imported_ports", lambda: dict(current))
     state = {"attached": {"172.16.4.10/1-2": 1}}
 
     with pytest.raises(RuntimeError, match="peer offline"):
@@ -362,6 +361,137 @@ def test_imported_ports_map_remote_busids_to_vhci_ports(source):
     assert remote_usb.parse_imported_ports(output) == {
         "172.16.4.10/1-2": 0,
     }
+
+
+def _import_listing(live):
+    """Render native usbip port records from live source identity and port data."""
+    records = []
+    for key, (vidpid, port) in live.items():
+        address, busid = key.rsplit("/", 1)
+        product = f"Adapter ({vidpid})" if vidpid else "Unknown adapter"
+        records.append(
+            f"Port {port:02d}: <Port in Use> at High Speed(480Mbps)\n"
+            f"       {product}\n"
+            f"       6-{port + 1} -> usbip://{address}:3240/{busid}\n"
+        )
+    return "".join(records)
+
+
+def test_imported_identity_is_scoped_to_its_own_port_record():
+    """Never carry an approved identity across an unknown or different port."""
+    live = {
+        "172.16.4.10/1-7": ("0BDA:C811", 0),
+        "172.16.4.10/1-9": (None, 1),
+        "172.16.4.20/1-7": ("0b05:1a62", 2),
+    }
+    vidpids = {}
+
+    ports = remote_usb.parse_imported_ports(_import_listing(live), vidpids=vidpids)
+
+    assert ports == {key: value[1] for key, value in live.items()}
+    assert vidpids == {
+        "172.16.4.10/1-7": "0bda:c811",
+        "172.16.4.20/1-7": "0b05:1a62",
+    }
+
+
+@pytest.mark.parametrize("address,allowed,identity,keep", [
+    ("172.16.4.10", ["0bda:c811"], "0bda:c811", True),
+    ("172.16.4.10", ["0b05:1a62"], "0bda:c811", False),
+    ("172.16.4.10", ["0bda:c811"], None, False),
+    ("172.16.4.20", ["0bda:c811"], "0bda:c811", False),
+    ("172.16.4.10", [], "0bda:c811", False),
+    (None, ["0bda:c811"], "0bda:c811", False),
+])
+def test_busy_import_retention_requires_live_certificate_and_configured_source(
+        monkeypatch, address, allowed, identity, keep):
+    """Recover lost state without detaching certified imports or retaining revocations."""
+    key = "172.16.4.10/1-7"
+    live = {key: (identity, 0)}
+    writes = []
+
+    def run(argv, **_kwargs):
+        """Hide the in-use device from discovery, as Linux usbipd does."""
+        output = _import_listing(live) if argv[:2] == ["usbip", "port"] else ""
+        if argv[:2] == ["usbip", "detach"]:
+            writes.append(tuple(argv))
+            live.clear()
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(remote_usb, "_run", run)
+    sources = [{"address": address, "vidpids": allowed}] if address else []
+    state = {"attached": {}}
+    for _ in range(2):
+        count, state = remote_usb._reconcile_importer(sources, state)
+        assert count == int(keep)
+        assert state["attached"] == ({key: 0} if keep else {})
+    assert len(writes) == (0 if keep else 1)
+
+
+def test_importer_converges_when_exporter_hides_imported_devices(monkeypatch):
+    """Two dongles remain attached across cycles instead of alternating every 30s."""
+    address = "172.16.4.10"
+    devices = {"1-7": "0bda:c811", "1-9": "0b05:1a62"}
+    live = {f"{address}/1-7": ("0bda:c811", 0)}
+    writes = []
+
+    def run(argv, **_kwargs):
+        """Simulate discovery hiding in-use devices and track import mutations."""
+        output = ""
+        if argv[:2] == ["usbip", "port"]:
+            output = _import_listing(live)
+        elif argv[:2] == ["usbip", "list"]:
+            output = "".join(
+                f"  {busid}: Adapter ({vidpid})\n"
+                for busid, vidpid in devices.items()
+                if f"{address}/{busid}" not in live
+            )
+        elif argv[:2] == ["usbip", "attach"]:
+            writes.append(tuple(argv))
+            busid = argv[-1]
+            live[f"{address}/{busid}"] = (devices[busid], len(live))
+        elif argv[:2] == ["usbip", "detach"]:
+            writes.append(tuple(argv))
+            port = int(argv[-1])
+            live.pop(next(key for key, item in live.items() if item[1] == port))
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    monkeypatch.setattr(remote_usb, "_run", run)
+    state = {"attached": {}}
+    for _ in range(3):
+        count, state = remote_usb._reconcile_importer(
+            [{"address": address, "vidpids": list(devices.values())}], state,
+        )
+        assert count == 2
+        assert state["attached"] == {f"{address}/1-7": 0, f"{address}/1-9": 1}
+    assert writes == [("usbip", "attach", "-r", address, "-b", "1-9")]
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_import_verification_waits_boundedly_for_kernel_enumeration(monkeypatch, ready):
+    """Retry initial absence and read errors without accepting permanent failure."""
+    key = "172.16.4.10/1-7"
+    clock = [0.0]
+    reads = [0]
+
+    def read():
+        """Expose a transient udev failure before the completed import appears."""
+        reads[0] += 1
+        if reads[0] == 2:
+            raise RuntimeError("usbip port returned 1: open vhci_driver")
+        return {key: 0} if ready and reads[0] >= 3 else {}
+
+    monkeypatch.setattr(remote_usb, "_imported_ports", read)
+    monkeypatch.setattr(remote_usb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(remote_usb.time, "sleep",
+                        lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    if ready:
+        assert remote_usb._wait_for_import(key) == {key: 0}
+        assert reads[0] == 3
+    else:
+        with pytest.raises(RuntimeError, match="attach verification failed"):
+            remote_usb._wait_for_import(key)
+        assert clock[0] == 5
 
 
 def test_firewall_only_accepts_exact_paired_private_peer():
@@ -515,7 +645,7 @@ def test_reconcile_importer_detaches_live_usbip_when_state_is_empty(monkeypatch)
     """Even with empty saved state, a live imported port is detected and detached."""
     # Simulate usbip port reporting one device at port 1, then empty after detach.
     live = {"172.16.4.10/1-2": 1}
-    monkeypatch.setattr(remote_usb, "_imported_ports", lambda: dict(live))
+    monkeypatch.setattr(remote_usb, "_imported_ports", lambda **_kwargs: dict(live))
     commands = []
 
     def fake_run(argv, **kwargs):
@@ -539,7 +669,7 @@ def test_reconcile_skips_disabled_fast_path_with_live_import(monkeypatch):
     """Live imported ports prevent the disabled fast path even with empty saved state."""
     # usbip port reports a device, then clears after detach.
     live = {"172.16.4.10/1-2": 1}
-    monkeypatch.setattr(remote_usb, "_imported_ports", lambda: dict(live))
+    monkeypatch.setattr(remote_usb, "_imported_ports", lambda **_kwargs: dict(live))
     monkeypatch.setattr(remote_usb, "_bound_busids", lambda: set())
     monkeypatch.setattr(remote_usb, "_load_state", lambda: {"bound": [], "attached": {}})
 
@@ -627,7 +757,7 @@ def test_reconcile_importer_fails_when_stale_detach_remains_live(monkeypatch):
     """usbip detach returning nonzero must raise and retain live mapping in state."""
     # Simulate a live import that is NOT in the desired set (stale device).
     live = {"172.16.4.20/1-2": 1}
-    monkeypatch.setattr(remote_usb, "_imported_ports", lambda: dict(live))
+    monkeypatch.setattr(remote_usb, "_imported_ports", lambda **_kwargs: dict(live))
 
     def fake_run(argv, **kwargs):
         if argv[:3] == ["usbip", "detach", "-p"]:
@@ -776,7 +906,8 @@ def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypa
     # First call returns the live mapping; second call (post-detach) fails.
     call_count = [0]
 
-    def fake_imported_ports():
+    def fake_imported_ports(**_kwargs):
+        """Fail the verification read after returning the initial snapshot."""
         call_count[0] += 1
         if call_count[0] == 1:
             return dict(live)
@@ -816,7 +947,8 @@ def test_reconcile_importer_preserves_state_on_source_discovery_cleanup_failure(
     live = {"172.16.4.20/1-2": 1}
     call_count = [0]
 
-    def fake_imported_ports():
+    def fake_imported_ports(**_kwargs):
+        """Fail the cleanup read after returning the initial snapshot."""
         call_count[0] += 1
         if call_count[0] == 1:
             return dict(live)
@@ -845,7 +977,8 @@ def test_reconcile_importer_preserves_state_on_source_discovery_cleanup_failure(
 def test_reconcile_reports_import_error_even_when_import_disabled(monkeypatch):
     """_reconcile_importer raising must set importer_status='error' regardless of import_enabled."""
     # No importer sources → import_enabled is False; stale attached mapping stays.
-    monkeypatch.setattr(remote_usb, "_imported_ports", lambda: {"172.16.4.20/1-2": 1})
+    monkeypatch.setattr(remote_usb, "_imported_ports",
+                        lambda **_kwargs: {"172.16.4.20/1-2": 1})
     monkeypatch.setattr(remote_usb, "_bound_busids", lambda: set())
     monkeypatch.setattr(remote_usb, "_load_state", lambda: {"bound": [], "attached": {}})
     monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "usbip" if name == "usbip" else None)
