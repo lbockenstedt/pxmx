@@ -138,6 +138,8 @@ def _imported_ports() -> dict[str, int]:
     result = _run(["usbip", "port"], timeout=15, check=False)
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
+        if "open vhci_driver (is vhci_hcd loaded?)" in detail.casefold():
+            return {}
         raise RuntimeError(
             "usbip port returned %d: %s" % (result.returncode, detail)
         )

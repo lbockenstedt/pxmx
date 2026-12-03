@@ -519,6 +519,78 @@ def test_imported_ports_raises_on_nonzero_usbip_port_exit(monkeypatch):
         remote_usb._imported_ports()
 
 
+def _usbip_without_vhci(argv, **_kwargs):
+    """Simulate usbip port on a host without the vhci import driver."""
+    if argv[:2] == ["usbip", "port"]:
+        return subprocess.CompletedProcess(
+            argv, 1, "", "open vhci_driver (is vhci_hcd loaded?)"
+        )
+    return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+def test_imported_ports_treats_missing_vhci_as_no_imports(monkeypatch):
+    """An exporter-only host with no vhci module has no imported ports."""
+    monkeypatch.setattr(remote_usb, "_run", _usbip_without_vhci)
+
+    assert remote_usb._imported_ports() == {}
+
+
+def test_exporter_reconciliation_continues_without_vhci_driver(monkeypatch):
+    """A missing vhci driver must not block exporter allowlist revocation."""
+    state = {"bound": [], "attached": {}}
+    applied = []
+    config = {
+        "exporter": {
+            "enabled": True,
+            "address": "172.16.4.10",
+            "allowed_clients": [],
+            "vidpids": ["1234:abcd"],
+        },
+    }
+
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: state)
+    monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "usbip" if name == "usbip" else None)
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+    monkeypatch.setattr(remote_usb, "_run", _usbip_without_vhci)
+
+    def apply_exporter(exporter, _agent, current):
+        """Record that the revoked exporter config still reaches reconciliation."""
+        applied.append(exporter)
+        return 0, current
+
+    monkeypatch.setattr(remote_usb, "_reconcile_exporter", apply_exporter)
+    status = remote_usb.reconcile(config, object())
+
+    assert applied == [config["exporter"]]
+    assert status["exporter_status"] == "waiting_for_pairing"
+    assert status["importer_status"] == "disabled"
+
+
+def test_empty_remote_usb_config_still_disables_exporter_without_vhci(monkeypatch):
+    """Tenant-scope fail-closed cleanup must run when vhci is absent."""
+    state = {"bound": ["1-2"], "attached": {}}
+    disabled = []
+
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: state)
+    monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "usbip" if name == "usbip" else None)
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+    monkeypatch.setattr(remote_usb, "_run", _usbip_without_vhci)
+
+    def disable_exporter(current):
+        """Record fail-closed teardown and clear the saved bindings."""
+        disabled.append(True)
+        current["bound"] = []
+
+    monkeypatch.setattr(remote_usb, "_disable_exporter", disable_exporter)
+    status = remote_usb.reconcile({}, object())
+
+    assert disabled == [True]
+    assert state["bound"] == []
+    assert status["status"] == "disabled"
+
+
 def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypatch):
     """Post-detach usbip port failure must raise and retain pre-detach verified mapping."""
     # A stale import (not in desired) must be preserved in state when post-detach read fails.
