@@ -65,6 +65,7 @@ from . import host_tuning
 from . import cs_sim
 from . import watchdogs
 from . import usb_provision
+from . import remote_usb
 from . import usb_diagnostics
 from . import guest_watchdog
 from . import pve_cmds
@@ -542,6 +543,9 @@ class ProxmoxAgent:
         # this before acting so it never provisions on a stale cached toggle — e.g.
         # auto-prov turned OFF while this spoke was down (the cache still says ON).
         self._cs_config_synced: bool = False
+        # Remote USB only acts after the hub confirms its current pairing.
+        self._remote_usb_config_synced: bool = False
+        self._remote_usb_status: Dict[str, Any] = {"status": "waiting_for_hub_config"}
         self.signer = MessageSigner(self.secret or "")
         self.hostname = socket.gethostname()
         self.agent_type = "pxmx-agent"
@@ -2238,6 +2242,7 @@ class ProxmoxAgent:
         # Start the self-update and systemd watchdog loops.
         asyncio.create_task(self._update_check_loop())
         asyncio.create_task(self._sd_watchdog_loop())
+        asyncio.create_task(remote_usb.run_loop(self))
         # Host tuning, re-asserted on every start. The installer applies the
         # same settings, but an installer-only change reaches NEW hosts and
         # silently skips every deployed one -- which is how a setting ends up
@@ -2557,36 +2562,36 @@ class ProxmoxAgent:
 
                     # Merge new config, save it, and react to changed settings.
                     if cmd_type == "UPDATE_CONFIG":
-                        old_cs = bool((self.config.get("client_simulation") or {}).get("enabled"))
-                        # Deep-merge, don't wholesale-replace: partial pushes from
-                        # the UI save (enabled/tenant only) and the CS bridge
-                        # (full usb_config) otherwise clobber each other, wiping
-                        # client_simulation.usb_config.vidpids → the provision
-                        # loop reports "no dongle_vidpids configured". See
-                        # _deep_merge_config.
-                        self.config = _deep_merge_config(self.config, data)
-                        # Persist the MERGED config so a restart resumes from the
-                        # full last-known config (not just the last partial push).
-                        self._save_persisted_config(self.config)
-                        # The hub has (re)confirmed CS config this session — release
-                        # the USB-provision loop's startup guard so it can act on a
-                        # toggle we KNOW is current, not a possibly-stale cache.
-                        # The spoke has now told us the cs setting.
-                        if "client_simulation" in (data or {}):
-                            self._cs_config_synced = True
-                        # Turn client simulation on or off if it changed.
-                        new_cs = bool((self.config.get("client_simulation") or {}).get("enabled"))
-                        if old_cs != new_cs:
-                            await self._set_cs_enabled(new_cs)
-                        # Managed crontab: apply immediately when the operator's
-                        # pasted content is part of this push (idempotent; the
-                        # telemetry loop also drift-corrects periodically).
-                        # Apply a changed managed crontab.
-                        if "managed_crontab" in data:
-                            self._managed_crontab_status = await managed_crontab.apply_managed_crontab(
-                                self.config.get("managed_crontab") or "")
-                            self._last_cron_reconcile = time.time()
-                        result = {"status": "SUCCESS", "message": "Config updated"}
+                        try:
+                            data = remote_usb.filter_stale_remote_usb_config(
+                                self.config, data)
+                        except ValueError as exc:
+                            result = {"status": "ERROR", "message": str(exc)}
+                        else:
+                            old_cs = bool((self.config.get("client_simulation") or {}).get("enabled"))
+                            # Deep-merge, don't wholesale-replace: partial pushes from
+                            # the UI save (enabled/tenant only) and the CS bridge
+                            # (full usb_config) otherwise clobber each other, wiping
+                            # client_simulation.usb_config. See _deep_merge_config.
+                            self.config = _deep_merge_config(self.config, data)
+                            # Persist the MERGED config so a restart resumes from the
+                            # full last-known config (not just the last partial push).
+                            self._save_persisted_config(self.config)
+                            # The hub has (re)confirmed current settings this session.
+                            if "client_simulation" in (data or {}):
+                                self._cs_config_synced = True
+                            if "remote_usb" in (data or {}):
+                                self._remote_usb_config_synced = True
+                            # Turn client simulation on or off if it changed.
+                            new_cs = bool((self.config.get("client_simulation") or {}).get("enabled"))
+                            if old_cs != new_cs:
+                                await self._set_cs_enabled(new_cs)
+                            # Managed crontab: apply immediately when included.
+                            if "managed_crontab" in data:
+                                self._managed_crontab_status = await managed_crontab.apply_managed_crontab(
+                                    self.config.get("managed_crontab") or "")
+                                self._last_cron_reconcile = time.time()
+                            result = {"status": "SUCCESS", "message": "Config updated"}
 
                     # VM list.
                     elif cmd_type == "GET_VM_LIST":
@@ -3540,6 +3545,7 @@ class ProxmoxAgent:
                             # page shows a real version instead of "unknown".
                             # `version` is computed at module load (get_version).
                             "agent_version": version,
+                            "remote_usb": self._remote_usb_status,
                         },
                     },
                 }
