@@ -97,22 +97,29 @@ def test_export_teardown_runs_with_auto_provision_off_and_no_dongle_config(monke
     assert result["torn_down"] == 1
 
 
-def test_remote_usb_reports_pending_local_teardown_errors(monkeypatch):
-    """A healthy USB/IP role still reports local teardown failures explicitly."""
+@pytest.mark.parametrize("role_status,expected_status", [
+    ("active", "partial"), ("partial", "partial"), ("error", "error"),
+])
+def test_remote_usb_reports_pending_local_teardown_errors(
+        monkeypatch, role_status, expected_status):
+    """Report cleanup failures without hiding an existing USB/IP role error."""
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     agent = SimpleNamespace(
         config={}, _remote_usb_config_synced=True,
         _remote_usb_teardown_failures={"90001": "disk busy"})
-    monkeypatch.setattr(remote_usb, "reconcile", lambda *args: {"status": "active"})
+    monkeypatch.setattr(remote_usb, "reconcile", lambda *args: {
+        "status": role_status, "message": "importer offline",
+    })
     monkeypatch.setattr(remote_usb.asyncio, "sleep",
                         AsyncMock(side_effect=asyncio.CancelledError))
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(remote_usb.run_loop(agent))
 
-    assert agent._remote_usb_status["status"] == "partial"
+    assert agent._remote_usb_status["status"] == expected_status
+    assert agent._remote_usb_status["message"].startswith("importer offline; ")
     assert agent._remote_usb_status["local_vm_teardown_failures"] == {"90001": "disk busy"}
 
 

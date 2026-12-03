@@ -616,8 +616,12 @@ async def run_loop(agent: Any) -> None:
                 failures = dict(getattr(agent, "_remote_usb_teardown_failures", {}))
                 if failures:
                     agent._remote_usb_status.update({
-                        "status": "partial",
-                        "message": "Local Client-Sim VM teardown failed; retrying",
+                        "status": ("error" if agent._remote_usb_status.get("status") == "error"
+                                   else "partial"),
+                        "message": "; ".join(filter(None, [
+                            agent._remote_usb_status.get("message"),
+                            "Local Client-Sim VM teardown failed; retrying",
+                        ])),
                         "local_vm_teardown_failures": failures,
                     })
             except asyncio.CancelledError:
