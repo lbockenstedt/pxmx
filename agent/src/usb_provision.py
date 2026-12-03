@@ -2364,13 +2364,17 @@ async def release_stale_assignments(existing) -> int:
 
 
 def scan_present_dongles(dongle_vidpids: Set[str],
-                          certified_types: Optional[Dict[str, str]] = None
+                          certified_types: Optional[Dict[str, str]] = None, *,
+                          include_exported: bool = True
                           ) -> Dict[str, Dict[str, Any]]:
     """Scan /sys/bus/usb/devices for currently-present dongles whose vid:pid is
     in the configured set (bash ``scan_usb_devices`` 1537-1620). Returns
     ``{bus_path: {vidpid, product, type}}``. ``type`` comes from the certified
-    map (default 'wireless')."""
+    map (default 'wireless'). Exporters use the raw default; local provisioning
+    passes ``include_exported=False`` to exclude USB/IP-owned devices."""
     # Results and the devices directory.
+    from .remote_usb import _bound_busids
+    exported = set() if include_exported else _bound_busids()
     certified_types = certified_types or {}
     out: Dict[str, Dict[str, Any]] = {}
     base = "/sys/bus/usb/devices"
@@ -2381,7 +2385,7 @@ def scan_present_dongles(dongle_vidpids: Set[str],
         return out
     # Each device entry that is a configured dongle.
     for name in entries:
-        if ":" in name:
+        if ":" in name or name in exported:
             continue
         dev = os.path.join(base, name)
         if not os.path.isdir(dev):
@@ -2400,6 +2404,52 @@ def scan_present_dongles(dongle_vidpids: Set[str],
         out[name] = {"vidpid": vidpid, "product": product,
                      "type": str(certified_types.get(vidpid, "wireless"))}
     return out
+
+
+async def _require_local_usb(bus: str) -> None:
+    """Reject a USB bus that USB/IP owns, including exports begun mid-clone."""
+    from .remote_usb import _bound_busids
+    if bus in await asyncio.to_thread(_bound_busids):
+        raise RuntimeError(f"USB bus {bus} is exported through USB/IP")
+
+
+async def _teardown_exported_usb_vms(agent) -> List[int]:
+    """Retire exported-bus guests, reporting failures without starving other work."""
+    from . import cs_guard, cs_sim, pve_cmds
+    from .remote_usb import _bound_busids, parse_qemu_usb_reservations
+    agent._remote_usb_teardown_failures = {}
+    exported = await asyncio.to_thread(_bound_busids)
+    if not exported or not getattr(agent, "cs_enabled", False):
+        return []
+    # Read live configs, not stale assignments; failed/orphaned destroys retry.
+    protected = _protected_vmids(agent)
+    torn_down = []
+    for vid in await pve_cmds.list_qemu_vmids():
+        if not cs_guard.is_sim_vm(vid, protected):
+            continue
+        try:
+            async with cs_sim._vm_lock(agent, vid):
+                cfg = await pve_cmds.qm_config(vid)
+                if str(cfg.get("template", 0)) == "1":
+                    continue
+                busids, _ = parse_qemu_usb_reservations([
+                    "\n".join(f"{key}: {value}" for key, value in cfg.items())
+                ])
+                conflicts = busids & exported & await asyncio.to_thread(_bound_busids)
+                if not conflicts:
+                    continue
+                bus = sorted(conflicts)[0]
+                logger.warning("remote USB: tearing down local CS VM %s: bus %s is exported",
+                               vid, bus)
+                result = await cs_sim.destroy_vm(agent, vid, bus=bus, protected=protected)
+                if not result.get("ok"):
+                    raise RuntimeError(result.get("reason") or "destroy did not complete")
+                torn_down.append(vid)
+        except (pve_cmds.PveError, cs_guard.GuardError, RuntimeError, OSError) as exc:
+            agent._remote_usb_teardown_failures[str(vid)] = str(exc)
+            logger.warning("remote USB teardown of VM %s failed; retrying next pass: %s",
+                           vid, exc)
+    return torn_down
 
 
 # Cached lsusb names and when they were read.
@@ -2887,9 +2937,9 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     5005-5060/2648-2666 into the pxmx agent (the LM cs spoke is only a relay, so
     the brain runs here). Layers, in order:
 
-    1. Reconcile stale usb_state (release buses whose VM no longer exists).
+    1. Tear down local guests on USB/IP exports, then reconcile stale usb_state.
     2. **Toggle gate**: ``usb_auto_provision`` off → telemetry-only pass (reconcile
-       only, no clone/teardown/delete/audit — mirrors ``refresh_usb_telemetry_only``).
+       only, except USB/IP conflict teardown).
     3. **provision_halt** + **resource thresholds**: cpu/mem 1h averages vs the
        provision/delete/ceiling thresholds.
     4. **Delete gate**: over the delete threshold → destroy the newest USB VM
@@ -2907,7 +2957,7 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     global _prov_run, _provision_reason, _provision_cfg_snapshot, \
         _provision_loop_last_run, _auto_provision_on
     # Local import to avoid an import cycle.
-    from . import pve_cmds  # local to avoid a top-level import cycle
+    from . import pve_cmds, remote_usb  # local to avoid a top-level import cycle
     # Settings and the certified dongle list.
     cs_cfg = agent.config.get("client_simulation") or {}
     usb_cfg = cs_cfg.get("usb_config") or {}
@@ -2934,6 +2984,9 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     _auto_provision_on = ap_on
     _early_shed = await _run_delete_gate(agent, usb_cfg) if ap_on else None
 
+    # Export cleanup cannot starve the safety shed or require clone prerequisites.
+    exported_torn_down = await _teardown_exported_usb_vms(agent)
+
     # No dongles configured: nothing to provision.
     if not dongle_vidpids:
         # Silent gate made loud — this is the #1 cause of "nothing provisions" and
@@ -2945,7 +2998,7 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
         logger.warning("auto-provision: no dongle_vidpids configured — certify USB "
                        "vid:pid values in the Simulations UI so dongles can be matched")
         return {"provisioned": 0,
-                "torn_down": 1 if _early_shed is not None else 0,
+                "torn_down": len(exported_torn_down) + int(_early_shed is not None),
                 "reason": "no dongle_vidpids configured"}
 
     # ap_on already computed above (before the early delete gate).
@@ -3038,7 +3091,9 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     # Load state, existing VMs, present dongles and the time.
     state = load_usb_state()
     existing = set(await pve_cmds.list_all_vmids())
-    present = scan_present_dongles(dongle_vidpids, certified_types)
+    present = await asyncio.to_thread(
+        scan_present_dongles, dongle_vidpids, certified_types, include_exported=False)
+    exported_buses = await asyncio.to_thread(remote_usb._bound_busids)
     now = time.time()
 
     # 1. Reconcile: drop every tracked VM no longer on the host. Symmetric prune
@@ -3152,17 +3207,18 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
         save_usb_state(state)
 
     # VMs torn down this pass (including the early shed).
-    torn_down: List[int] = []
+    torn_down: List[int] = list(exported_torn_down)
     if _early_shed is not None:
         torn_down.append(_early_shed)
 
-    # 2. Toggle gate — off = telemetry-only (no VM mutations).
+    # 2. Toggle gate — ownership conflicts were handled before this gate.
     if not ap_on:
         save_usb_state(state)
         usb_resource_gate._provision_halt = None
         _provision_reason = "auto-provision disabled"
         logger.debug("auto-provision: usb_auto_provision=off — telemetry-only pass")
-        return {"provisioned": 0, "torn_down": 0, "reason": "auto-provision disabled"}
+        return {"provisioned": 0, "torn_down": len(torn_down),
+                "reason": "auto-provision disabled"}
 
     # 2b. Migrate to per-host batches: destroy agent-owned sim VMs whose VMIDs
     #     fall outside this host's batch range (created under the old flat
@@ -3240,6 +3296,8 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     vidpid_by_bus = state.setdefault("vidpid_by_bus", {})
     # Follow dongles that moved to a new bus.
     for old_bus, vmid in list(state["bus_to_vmid"].items()):
+        if old_bus in exported_buses:
+            continue
         if old_bus in present:
             continue  # still on the same bus — nothing to migrate
         # Its vid:pid; skip if unknown.
@@ -3310,6 +3368,8 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
         from . import cs_sim  # deferred — cs_sim imports usb_provision
         # Check each assigned bus.
         for bus, vmid in list(state["bus_to_vmid"].items()):
+            if bus in exported_buses:
+                continue
             # Present: clear its missing timer.
             if bus in present:
                 state["missing_since"].pop(bus, None)
@@ -4320,6 +4380,7 @@ async def _clone_and_provision(agent, vmid: int, bus: str,
     """
     # Only needed here.
     from . import pve_cmds
+    await _require_local_usb(bus)
     # Protected VMs and the new VM's name.
     protected = _protected_vmids(agent)
     name = _vm_name(vmid) or f"sim-{vmid}-{info.get('type', 'wireless')}"
@@ -4328,6 +4389,7 @@ async def _clone_and_provision(agent, vmid: int, bus: str,
                             pool=_sim_pool(agent), timeout=600)
     await pve_cmds.qm_set(vmid, "--onboot", "1", "--startup", "order=2,up=60",
                          protected=protected)
+    await _require_local_usb(bus)
     await pve_cmds.qm_set(vmid, "-usb0", f"host={bus}", protected=protected)
     # Optional VLAN NIC (usb_cfg.vlan_nic e.g. "vlan20") — best-effort.
     # Optional VLAN bridge for the NIC.
@@ -4336,6 +4398,7 @@ async def _clone_and_provision(agent, vmid: int, bus: str,
         await pve_cmds.qm_set(vmid, "-net0", f"virtio,bridge={vlan}",
                               protected=protected)
     # Start it, record the assignment, and finish setup.
+    await _require_local_usb(bus)
     await pve_cmds.qm_start(vmid, protected=protected)
     set_assignment(vmid, bus, image_num)
     await finish_clone(agent, vmid, name, state, bus=bus, image_num=image_num,
