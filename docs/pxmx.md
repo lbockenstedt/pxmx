@@ -19,6 +19,8 @@ Under the hood it also runs the Client-Simulation (cs) **auto-provisioning brain
 
 Proxmox agents also provide **Remote USB** through Linux USB/IP. When paired from the LM WebUI, an exporter binds only certified VID:PIDs and accepts only its configured importer peers; a Client-Sim-enabled importer attaches those devices locally. The agent installs `usbip` and `nftables` on first activation and reconciles the configuration in the background. Existing agents receive the feature through the normal self-update cycle.
 
+Linux USB/IP hides in-use devices from `usbip list -r`. Reconciliation retains an existing import only while its source remains configured and its live VID:PID is still certified, including after local ownership state is lost. An empty discovery list alone does not tear down a valid import. New attachments get a bounded enumeration wait before verification fails; source removal, certification revocation and discovery failures still trigger fail-closed cleanup.
+
 Actually exported dongles cannot back local Client-Sim VMs. On the next provisioning pass (normally every 60 seconds), conflicting local sim VMs are stopped and destroyed, even with auto-provision off; templates and protected VMIDs are never removed, and template-refresh pauses defer cleanup. Failed teardown is logged, reported in Remote USB status and retried without blocking other clients. Existing local reservations still block **new** exports: merely enabling Remote USB does not evict them. Imported dongles remain usable on the receiving host.
 
 ## Entrypoints
