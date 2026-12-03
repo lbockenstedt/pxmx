@@ -82,8 +82,7 @@ def test_importer_attaches_only_remote_vidpids_in_the_allowlist(monkeypatch):
         elif argv[:2] == ["usbip", "port"]:
             output = "".join(
                 f"Port {port:02d}: <Port in Use> at High Speed(480Mbps)\n"
-                f"    Remote host: {address}\n"
-                f"    Remote busid: {busid}\n"
+                f"    5-{port + 1} -> usbip://{address}:3240/{busid}\n"
                 for (address, busid), port in attached.items()
             )
         elif argv[:2] == ["usbip", "attach"]:
@@ -202,14 +201,18 @@ def test_importer_error_reports_remaining_attachments(monkeypatch):
     assert status["imported"] == 1
 
 
-def test_imported_ports_map_remote_busids_to_vhci_ports():
+@pytest.mark.parametrize("source", [
+    "    Remote host: 172.16.4.10\n    Remote busid: 1-2\n",
+    "       5-1 -> usbip://172.16.4.10:3240/1-2\n"
+    "           -> remote bus/dev 001/002\n",
+])
+def test_imported_ports_map_remote_busids_to_vhci_ports(source):
     """Map each kernel vhci port to the corresponding remote source."""
     output = (
         "Imported USB devices\n"
         "====================\n"
         "Port 00: <Port in Use> at High Speed(480Mbps)\n"
-        "    Remote host: 172.16.4.10\n"
-        "    Remote busid: 1-2\n"
+        + source
     )
     assert remote_usb.parse_imported_ports(output) == {
         "172.16.4.10/1-2": 0,
@@ -507,8 +510,9 @@ def test_reconcile_importer_fails_when_stale_detach_remains_live(monkeypatch):
     assert state["attached"] == {"172.16.4.20/1-2": 1}
 
 
-def test_imported_ports_raises_on_nonzero_usbip_port_exit(monkeypatch):
+def test_imported_ports_raises_on_nonzero_usbip_port_exit(monkeypatch, tmp_path):
     """_imported_ports must reject nonzero usbip port status explicitly."""
+    monkeypatch.setattr(remote_usb, "_VHCI_DEVICE", tmp_path / "vhci_hcd.0")
     def fake_run(argv, **kwargs):
         if argv[:2] == ["usbip", "port"]:
             return subprocess.CompletedProcess(argv, 1, "", "device error")
@@ -519,23 +523,33 @@ def test_imported_ports_raises_on_nonzero_usbip_port_exit(monkeypatch):
         remote_usb._imported_ports()
 
 
-def _usbip_without_vhci(argv, **_kwargs):
-    """Simulate usbip port on a host without the vhci import driver."""
-    if argv[:2] == ["usbip", "port"]:
-        return subprocess.CompletedProcess(
-            argv, 1, "", "open vhci_driver (is vhci_hcd loaded?)"
-        )
-    return subprocess.CompletedProcess(argv, 0, "", "")
+_VHCI_ERROR_CASES = [
+    "open vhci_driver (is vhci_hcd loaded?)",
+    "libusbip: error: udev_device_new_from_subsystem_sysname failed\n"
+    "usbip: error: open vhci_driver\nusbip: error: list imported devices",
+]
 
 
-def test_imported_ports_treats_missing_vhci_as_no_imports(monkeypatch):
+@pytest.fixture(params=_VHCI_ERROR_CASES)
+def usbip_without_vhci(monkeypatch, tmp_path, request):
+    """Simulate both USB/IP diagnostics with no importer controller present."""
+    monkeypatch.setattr(remote_usb, "_VHCI_DEVICE", tmp_path / "vhci_hcd.0")
+
+    def fake_run(argv, **kwargs):
+        """Return the selected missing-controller error for port queries."""
+        if argv[:2] == ["usbip", "port"]:
+            return subprocess.CompletedProcess(argv, 1, "", request.param)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+
+
+def test_imported_ports_treats_missing_vhci_as_no_imports(usbip_without_vhci):
     """An exporter-only host with no vhci module has no imported ports."""
-    monkeypatch.setattr(remote_usb, "_run", _usbip_without_vhci)
-
     assert remote_usb._imported_ports() == {}
 
 
-def test_exporter_reconciliation_continues_without_vhci_driver(monkeypatch):
+def test_exporter_reconciliation_continues_without_vhci_driver(monkeypatch, usbip_without_vhci):
     """A missing vhci driver must not block exporter allowlist revocation."""
     state = {"bound": [], "attached": {}}
     applied = []
@@ -552,7 +566,6 @@ def test_exporter_reconciliation_continues_without_vhci_driver(monkeypatch):
     monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "usbip" if name == "usbip" else None)
     monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
     monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
-    monkeypatch.setattr(remote_usb, "_run", _usbip_without_vhci)
 
     def apply_exporter(exporter, _agent, current):
         """Record that the revoked exporter config still reaches reconciliation."""
@@ -567,7 +580,7 @@ def test_exporter_reconciliation_continues_without_vhci_driver(monkeypatch):
     assert status["importer_status"] == "disabled"
 
 
-def test_empty_remote_usb_config_still_disables_exporter_without_vhci(monkeypatch):
+def test_empty_remote_usb_config_still_disables_exporter_without_vhci(monkeypatch, usbip_without_vhci):
     """Tenant-scope fail-closed cleanup must run when vhci is absent."""
     state = {"bound": ["1-2"], "attached": {}}
     disabled = []
@@ -576,7 +589,6 @@ def test_empty_remote_usb_config_still_disables_exporter_without_vhci(monkeypatc
     monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "usbip" if name == "usbip" else None)
     monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
     monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
-    monkeypatch.setattr(remote_usb, "_run", _usbip_without_vhci)
 
     def disable_exporter(current):
         """Record fail-closed teardown and clear the saved bindings."""
@@ -589,6 +601,27 @@ def test_empty_remote_usb_config_still_disables_exporter_without_vhci(monkeypatc
     assert disabled == [True]
     assert state["bound"] == []
     assert status["status"] == "disabled"
+
+
+@pytest.mark.parametrize("vhci_error", _VHCI_ERROR_CASES)
+def test_imported_ports_raises_when_vhci_device_exists_and_error_occurs(monkeypatch, tmp_path, vhci_error):
+    """When the vhci controller path exists, open-vhci errors must still raise."""
+    vhci_path = tmp_path / "vhci_hcd.0"
+    vhci_path.mkdir()
+    monkeypatch.setattr(remote_usb, "_VHCI_DEVICE", vhci_path)
+
+    def fake_run(argv, **kwargs):
+        """Simulate a genuine query failure despite an existing controller."""
+        if argv[:2] == ["usbip", "port"]:
+            return subprocess.CompletedProcess(
+                argv, 1, "",
+                vhci_error,
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    with pytest.raises(RuntimeError, match="usbip port returned 1"):
+        remote_usb._imported_ports()
 
 
 def test_reconcile_importer_preserves_state_when_post_detach_read_fails(monkeypatch):

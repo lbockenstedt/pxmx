@@ -15,6 +15,7 @@ from typing import Any
 
 logger = logging.getLogger("PxmxAgent")
 _USBIP_PORT = 3240
+_VHCI_DEVICE = Path("/sys/devices/platform/vhci_hcd.0")
 _NFT_TABLE = "lm_remote_usb"
 _STATE_PATH = Path("/var/lib/pxmx/remote_usb_state.json")
 _VIDPID_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
@@ -22,6 +23,7 @@ _BUSID_RE = re.compile(r"^\d+-[\d.]+$")
 _REMOTE_BUSID_RE = re.compile(r"^\s*([\d]+-[\d.]+):\s+")
 _REMOTE_VIDPID_RE = re.compile(r"\(([0-9a-f]{4}:[0-9a-f]{4})\)", re.IGNORECASE)
 _PORT_RE = re.compile(r"^\s*Port\s+(\d+):", re.MULTILINE)
+_IMPORTED_SOURCE_RE = re.compile(r"^\s*\S+\s+->\s+usbip://([0-9.]+):[0-9]+/(\d+-[\d.]+)\s*$")
 _QEMU_USB_RE = re.compile(r"^\s*usb\d+\s*:\s*(.*)$", re.MULTILINE)
 _HOST_RE = re.compile(r"(?:^|,)\s*host=([^,]+)")
 
@@ -127,6 +129,8 @@ def parse_imported_ports(output: str) -> dict[str, int]:
             current_address = line.split("Remote host:", 1)[1].strip()
         elif "Remote busid:" in line:
             current_busid = line.split("Remote busid:", 1)[1].strip()
+        elif match := _IMPORTED_SOURCE_RE.match(line):
+            current_address, current_busid = match.groups()
     # Include the final record, which has no following port marker.
     if current_port is not None and current_address and current_busid:
         ports[f"{current_address}/{current_busid}"] = current_port
@@ -138,7 +142,7 @@ def _imported_ports() -> dict[str, int]:
     result = _run(["usbip", "port"], timeout=15, check=False)
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
-        if "open vhci_driver (is vhci_hcd loaded?)" in detail.casefold():
+        if "open vhci_driver" in detail.casefold() and not _VHCI_DEVICE.exists():
             return {}
         raise RuntimeError(
             "usbip port returned %d: %s" % (result.returncode, detail)
