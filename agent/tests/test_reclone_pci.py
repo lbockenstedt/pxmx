@@ -128,6 +128,21 @@ def test_vm_with_neither_usb_nor_pci_still_fails_untouched(monkeypatch):
     assert calls["held_during_destroy"] is None
 
 
+def test_exported_usb_vm_cannot_be_recloned(monkeypatch):
+    """A local reclone must not reclaim a bus already owned by USB/IP."""
+    from unittest.mock import AsyncMock
+    calls = _setup(monkeypatch, {"usb0": "host=1-2"})
+    monkeypatch.setattr(_cs.os.path, "isdir", lambda p: True)
+    monkeypatch.setattr(
+        _prov, "_require_local_usb",
+        AsyncMock(side_effect=RuntimeError("USB bus 1-2 is exported through USB/IP")))
+    result = _core()
+    assert result["ok"] is False
+    assert "exported" in result["error"]
+    assert calls["held_during_destroy"] is None
+    assert calls["set"] == []
+
+
 def test_held_controller_is_not_offered_to_the_provisioner(monkeypatch):
     async def _vmids():
         return []

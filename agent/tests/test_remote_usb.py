@@ -7,6 +7,102 @@ import pytest
 from src import remote_usb
 
 
+@pytest.mark.parametrize("exported_count", [0, 10, 11])
+def test_local_provision_loop_clones_only_nonexported_dongles(monkeypatch, exported_count):
+    """Eleven physical dongles with ten exports produce exactly one local VM."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from src import pve_cmds, usb_provision as up, usb_state_store
+    buses = [f"1-{index}" for index in range(1, 12)]
+    exported = set(buses[:exported_count])
+    state = usb_state_store._new_usb_state()
+    agent = SimpleNamespace(config={"client_simulation": {"usb_config": {
+        "vidpids": ["0bda:8176"], "usb_auto_provision": True,
+        "image1_template_id": 100,
+    }}}, cs_enabled=True, hostname="sim-01")
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: exported)
+    monkeypatch.setattr(up.os, "listdir", lambda _: buses)
+    monkeypatch.setattr(up.os.path, "isdir", lambda _: True)
+    monkeypatch.setattr(up, "_read_sysfs", lambda path: (
+        "0bda" if path.endswith("/idVendor") else
+        "8176" if path.endswith("/idProduct") else "Adapter"))
+    monkeypatch.setattr(up, "_refresh_paused", False)
+    monkeypatch.setattr(up, "_prov_run", {"running": False, "items": []})
+    monkeypatch.setattr(up, "load_usb_state", lambda: state)
+    monkeypatch.setattr(up, "save_usb_state", Mock())
+    monkeypatch.setattr(up, "_read_quarantine", lambda: {})
+    monkeypatch.setattr(up, "prune_ghost_vms", lambda _: False)
+    monkeypatch.setattr(up, "reconcile_bus_map", lambda: [])
+    monkeypatch.setattr(up, "_load_delete_gate_cooldown", lambda: 0)
+    monkeypatch.setattr(up.usb_resource_gate, "cpu_samples", lambda: [])
+    monkeypatch.setattr(up.usb_resource_gate, "mem_samples", lambda: [])
+    for name in ("_ensure_sim_pool", "reconcile_vm_configs",
+                 "release_stale_assignments", "_run_post_prov_retry_queue",
+                 "_run_post_prov_reboot_queue", "dongle_health_check_and_recover",
+                 "hostname_audit_and_restamp", "_vmid_gap_audit", "_provision_pci_tier"):
+        monkeypatch.setattr(up, name, AsyncMock(return_value=0))
+    monkeypatch.setattr(up, "_run_delete_gate", AsyncMock(return_value=None))
+    monkeypatch.setattr(up, "_resolve_template_vmid", AsyncMock(return_value=100))
+    monkeypatch.setattr(up, "scan_dmesg_usb_errors", AsyncMock(return_value={}))
+    monkeypatch.setattr(pve_cmds, "list_all_vmids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pve_cmds, "list_qemu_vmids", AsyncMock(return_value=[]))
+    clone = AsyncMock()
+    monkeypatch.setattr(up, "_clone_and_provision", clone)
+
+    result = asyncio.run(up.run_provision_loop(agent))
+
+    assert result["provisioned"] == 11 - exported_count
+    assert {call.args[2] for call in clone.await_args_list} == set(buses) - exported
+
+
+def test_export_teardown_runs_with_auto_provision_off_and_no_dongle_config(monkeypatch):
+    """Missing clone prerequisites must not suppress exported-VM cleanup."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from src import usb_provision as up
+    agent = SimpleNamespace(config={"client_simulation": {"usb_config": {
+        "usb_auto_provision": False,
+    }}})
+    teardown = AsyncMock(return_value=[90001])
+    monkeypatch.setattr(up, "_refresh_paused", False)
+    monkeypatch.setattr(up, "_teardown_exported_usb_vms", teardown)
+
+    result = asyncio.run(up.run_provision_loop(agent))
+
+    teardown.assert_awaited_once_with(agent)
+    assert result["torn_down"] == 1
+
+
+def test_exporter_keeps_live_exports_while_local_vm_cleanup_is_pending(monkeypatch):
+    """Local reservations cannot reclaim an already exported certified bus."""
+    from src import usb_provision
+    monkeypatch.setattr(usb_provision, "scan_present_dongles", lambda _: {
+        "1-1": {"vidpid": "0bda:8176"},
+        "1-2": {"vidpid": "0bda:8176"},
+    })
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: {"1-1"})
+    monkeypatch.setattr(remote_usb, "_qemu_reservations",
+                        lambda: ({"1-1", "1-2"}, set()))
+    assert remote_usb._present_allowlisted(
+        {"0bda:8176"}, {"1-1", "1-2"}) == {"1-1"}
+
+
+def test_exporter_reserves_buses_while_local_clones_are_in_flight(monkeypatch):
+    """A clone is reserved before its final on-disk USB assignment exists."""
+    from types import SimpleNamespace
+    from src import usb_provision
+    monkeypatch.setattr(usb_provision, "load_usb_state",
+                        lambda: {"bus_to_vmid": {"1-1": "90001"}})
+    monkeypatch.setattr(usb_provision, "current_prov_run", lambda: {"items": [
+        {"bus": "1-2", "status": "provisioning"},
+        {"bus": "1-3", "status": "failed"},
+    ]})
+    assert remote_usb._assigned_busids(
+        SimpleNamespace(cs_enabled=True)) == {"1-1", "1-2"}
+
+
 def test_private_ipv4_accepts_only_rfc1918_hosts():
     """Reject USB/IP endpoints outside private IPv4 space."""
     assert remote_usb._private_ipv4("172.16.4.20") == "172.16.4.20"

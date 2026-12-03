@@ -315,16 +315,20 @@ def _disable_exporter(state: dict) -> None:
 
 
 def _assigned_busids(agent: Any) -> set[str]:
-    """Exclude dongles already tracked as passed through to local CS VMs."""
+    """Reserve both local assignments and buses with a clone in flight."""
     if not getattr(agent, "cs_enabled", False):
         return set()
     from . import usb_provision
     state = usb_provision.load_usb_state()
-    return {str(busid) for busid in (state.get("bus_to_vmid") or {})}
+    assigned = {str(busid) for busid in (state.get("bus_to_vmid") or {})}
+    for item in (usb_provision.current_prov_run() or {}).get("items", []):
+        if item.get("status") == "provisioning" and item.get("bus"):
+            assigned.add(str(item["bus"]))
+    return assigned
 
 
 def _qemu_reservations() -> tuple[set[str], set[str]]:
-    """Read configured QEMU USB passthroughs so exported devices stay local."""
+    """Read configured QEMU USB passthroughs before choosing new exports."""
     config_dir = Path("/etc/pve/qemu-server")
     contents = []
     for path in config_dir.glob("*.conf"):
@@ -336,15 +340,18 @@ def _qemu_reservations() -> tuple[set[str], set[str]]:
 
 
 def _present_allowlisted(allowed_vidpids: set[str], assigned: set[str]) -> set[str]:
-    """Find certified USB devices that are not already assigned to local VMs."""
+    """Keep live certified exports; exclude local reservations from new exports."""
     from . import usb_provision
     present = usb_provision.scan_present_dongles(allowed_vidpids)
     reserved_busids, reserved_vidpids = _qemu_reservations()
+    exported = _bound_busids()
     return {
         busid for busid, device in present.items()
-        if busid not in assigned
-        and busid not in reserved_busids
-        and str(device.get("vidpid", "")).lower() not in reserved_vidpids
+        if busid in exported or (
+            busid not in assigned
+            and busid not in reserved_busids
+            and str(device.get("vidpid", "")).lower() not in reserved_vidpids
+        )
     }
 
 
