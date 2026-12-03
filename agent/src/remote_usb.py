@@ -530,10 +530,12 @@ def reconcile(config: dict, agent: Any) -> dict:
             exporter_status = "active"
     else:
         exporter_status = "disabled"
-    importer_status = (
-        "error" if import_error else
-        "active" if imported_count else "waiting_for_devices"
-    ) if import_enabled else "disabled"
+    if import_error:
+        importer_status = "error"
+    elif import_enabled:
+        importer_status = "active" if imported_count else "waiting_for_devices"
+    else:
+        importer_status = "disabled"
     if import_error:
         return {
             "status": "partial" if exporter_status == "active" else "error",

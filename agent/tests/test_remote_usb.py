@@ -663,3 +663,33 @@ def test_reconcile_importer_preserves_state_on_source_discovery_cleanup_failure(
     # state retains the initial verified mapping despite the failed cleanup reread
     assert state["attached"] == {"172.16.4.20/1-2": 1}
 
+
+def test_reconcile_reports_import_error_even_when_import_disabled(monkeypatch):
+    """_reconcile_importer raising must set importer_status='error' regardless of import_enabled."""
+    # No importer sources → import_enabled is False; stale attached mapping stays.
+    monkeypatch.setattr(remote_usb, "_imported_ports", lambda: {"172.16.4.20/1-2": 1})
+    monkeypatch.setattr(remote_usb, "_bound_busids", lambda: set())
+    monkeypatch.setattr(remote_usb, "_load_state", lambda: {"bound": [], "attached": {}})
+    monkeypatch.setattr(remote_usb.shutil, "which", lambda name: "usbip" if name == "usbip" else None)
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["usbip", "list", "-r"]:
+            raise RuntimeError("peer offline")
+        if argv[:3] == ["usbip", "detach", "-p"]:
+            raise subprocess.CalledProcessError(1, argv, "detach failed")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    monkeypatch.setattr(remote_usb, "_ensure_dependencies", lambda: None)
+    monkeypatch.setattr(remote_usb, "_save_state", lambda _state: None)
+
+    result = remote_usb.reconcile(
+        {"exporter": {"enabled": False}, "importer": {"sources": []}},
+        None,
+    )
+
+    assert result["status"] == "error"
+    assert result["importer_status"] == "error"
+    assert result["exporter_status"] == "disabled"
+    assert result["imported"] == 1
+
