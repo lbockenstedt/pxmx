@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import vhci_capacity
+
 
 logger = logging.getLogger("PxmxAgent")
 _USBIP_PORT = 3240
@@ -425,6 +427,27 @@ def _reconcile_exporter(config: dict, agent: Any, state: dict) -> tuple[int, dic
     return len(desired), state
 
 
+def _detach_all_imports(ports: dict[str, int]) -> None:
+    """Detach every live USB/IP port so the VHCI module can be reloaded safely."""
+    for port in ports.values():
+        _run(["usbip", "detach", "-p", str(port)], timeout=15)
+    # A detach can return 0 while usbip still lists the port for a moment, so poll
+    # boundedly (same pattern as _wait_for_import) instead of checking once.
+    deadline = time.monotonic() + 5
+    while _imported_ports():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("USB/IP ports are still attached after detach")
+        time.sleep(0.25)
+
+
+def _check_importer_capacity(current: dict[str, int]) -> dict[str, int]:
+    """Monitor VHCI capacity independently of whether certified devices are available."""
+    vhci_capacity.ensure_capacity(
+        lambda: _detach_all_imports(dict(current)), run=vhci_capacity._run
+    )
+    return _imported_ports()
+
+
 def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
     """Attach certified remote USB devices and detach stale manager-owned ports."""
     desired: dict[str, str] = {}
@@ -462,6 +485,9 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
             state["attached"] = dict(current)
             raise
         state["attached"] = dict(remaining)
+        if sources:
+            remaining = _check_importer_capacity(remaining)
+            state["attached"] = dict(remaining)
         if remaining:
             raise RuntimeError(
                 "USB/IP source discovery failed and existing imports could not all be detached"
@@ -498,8 +524,12 @@ def _reconcile_importer(sources: list[dict], state: dict) -> tuple[int, dict]:
         if key not in current:
             attached.pop(key, None)
 
-    if desired:
-        _run(["modprobe", "vhci_hcd"])
+    if sources:
+        # Keep the capacity monitor running even when no certified device is available.
+        # Re-read the live ports whatever the reload reported: a detach can remove
+        # some ports before it fails, and detached=False would leave them in the snapshot.
+        current = _check_importer_capacity(current)
+        attached = {}
     # Attach only remaining approved devices and refresh kernel port numbers.
     for key, address in desired.items():
         if key in current:
@@ -589,6 +619,7 @@ def reconcile(config: dict, agent: Any) -> dict:
             "imported": imported_count,
             "exporter_status": exporter_status,
             "importer_status": importer_status,
+            "vhci_capacity": vhci_capacity.summary() if import_enabled else None,
             "checked_at": time.time(),
         }
     if exported_count or imported_count:
@@ -605,6 +636,7 @@ def reconcile(config: dict, agent: Any) -> dict:
         "imported": imported_count,
         "exporter_status": exporter_status,
         "importer_status": importer_status,
+        "vhci_capacity": vhci_capacity.summary() if import_enabled else None,
         "checked_at": time.time(),
     }
 

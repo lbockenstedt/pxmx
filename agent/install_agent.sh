@@ -674,6 +674,23 @@ exit 1
 HELPER
 chmod 0755 /usr/local/bin/lm-component-update-restart
 
+# ── USB/IP VHCI capacity (DKMS vhci_hcd build, fail-closed) ──────────────────
+# Raises the in-tree vhci_hcd limits (8 ports, 1 controller; compile-time) to
+# 15 ports x 8 controllers per pool, built from the Proxmox kernel's own source
+# package. It never reboots and never changes Secure Boot or MOK. Any doubt leaves
+# the in-tree module in place and prints the reason (docs/pxmx.md).
+# The helper only QUEUES the build: the DKMS transaction runs in the supervised
+# transient unit lm-vhci-build.service, outside this script and the agent service, so
+# neither this installer nor an agent restart below can kill it. The helper reports the
+# queue status (queued, busy, fenced, unknown or unavailable) and exits at once.
+echo "🔌 Checking USB/IP VHCI capacity (target 15 ports x 8 controllers per pool)..."
+if [ -f "$INSTALL_DIR/src/vhci_capacity.py" ]; then
+    python3 "$INSTALL_DIR/src/vhci_capacity.py" install \
+        || echo "   ⚠ VHCI setup queued nothing (see status above); in-tree vhci_hcd left unchanged"
+else
+    echo "   ⚠ $INSTALL_DIR/src/vhci_capacity.py missing; in-tree vhci_hcd left unchanged"
+fi
+
 # ── Kernel crash-hardening ────────────────────────────────────────────────────
 # Re-provide the kernel-level recovery the legacy cs bash agent deployed
 # (install-proxmox-agent.sh [6/7]) that the unified agent dropped in favor of
