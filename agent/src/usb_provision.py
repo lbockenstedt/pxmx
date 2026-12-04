@@ -2261,7 +2261,8 @@ async def _vm_has_usb_passthrough(vid: int) -> bool:
 
 
 async def reconcile_vm_configs(agent, start: int, end: int,
-                               present, now: float, existing) -> bool:
+                               present, now: float, existing,
+                               excluded_buses: set[str] | None = None) -> bool:
     """Rebuild bus_to_vmid from each sim VM's ACTUAL usb passthrough (source of
     truth = ``qm config``), so a dongle-backed VM that fell out of the state file
     is re-tracked instead of stranded (a stranded VM is invisible to the
@@ -2270,7 +2271,8 @@ async def reconcile_vm_configs(agent, start: int, end: int,
     (one ``qm config`` each — ~zero cost once everything is tracked). A present
     dongle → active tracking; an absent dongle → tracked + missing_since=now so
     the teardown counts it down and sheds it. Non-passthrough VMs are never
-    touched. Returns True if anything was re-tracked."""
+    touched. USB/IP-owned or intended buses must not be adopted. Returns True
+    if anything was re-tracked."""
     # Only needed here.
     from . import pve_cmds
     # VMIDs already tracked.
@@ -2286,8 +2288,8 @@ async def reconcile_vm_configs(agent, start: int, end: int,
             continue
         # Its USB bus; skip if none.
         bus = await _vm_usb_bus(vid)
-        if not bus:
-            continue  # not a dongle VM — never auto-track/shed it
+        if not bus or (excluded_buses and bus in excluded_buses):
+            continue  # don't adopt a USB/IP-owned or intended reservation
         # Track it under that bus.
         image = int((st.get("vmid_to_image") or {}).get(str(vid), 1) or 1)
         st.setdefault("bus_to_vmid", {})[bus] = str(vid)
@@ -2406,19 +2408,29 @@ def scan_present_dongles(dongle_vidpids: Set[str],
     return out
 
 
-async def _require_local_usb(bus: str) -> None:
-    """Reject a USB bus that USB/IP owns, including exports begun mid-clone."""
-    from .remote_usb import _bound_busids
-    if bus in await asyncio.to_thread(_bound_busids):
+async def _require_local_usb(bus: str, agent) -> None:
+    """Reject a USB bus that USB/IP owns, including exports begun mid-clone.
+
+    ``agent`` is required: the export intent lives on it, so a caller that
+    omits it would silently skip the intent check (the bug this guards)."""
+    from .remote_usb import _bound_busids, export_intent_busids
+    owned = (await asyncio.to_thread(_bound_busids)
+             | await asyncio.to_thread(export_intent_busids, agent))
+    if bus in owned:
         raise RuntimeError(f"USB bus {bus} is exported through USB/IP")
 
 
 async def _teardown_exported_usb_vms(agent) -> List[int]:
     """Retire exported-bus guests, reporting failures without starving other work."""
     from . import cs_guard, cs_sim, pve_cmds
-    from .remote_usb import _bound_busids, parse_qemu_usb_reservations
+    from .remote_usb import (
+        _bound_busids,
+        export_intent_busids,
+        parse_qemu_usb_reservations,
+    )
     agent._remote_usb_teardown_failures = {}
-    exported = await asyncio.to_thread(_bound_busids)
+    exported = (await asyncio.to_thread(_bound_busids)
+                | await asyncio.to_thread(export_intent_busids, agent))
     if not exported or not getattr(agent, "cs_enabled", False):
         return []
     # Read live configs, not stale assignments; failed/orphaned destroys retry.
@@ -2430,16 +2442,37 @@ async def _teardown_exported_usb_vms(agent) -> List[int]:
         try:
             async with cs_sim._vm_lock(agent, vid):
                 cfg = await pve_cmds.qm_config(vid)
-                if str(cfg.get("template", 0)) == "1":
+                protected = _protected_vmids(agent)
+                if not cs_guard.is_sim_vm(vid, protected) or str(cfg.get("template", 0)) == "1":
                     continue
-                busids, _ = parse_qemu_usb_reservations([
+                busids, vidpids = parse_qemu_usb_reservations([
                     "\n".join(f"{key}: {value}" for key, value in cfg.items())
                 ])
-                conflicts = busids & exported & await asyncio.to_thread(_bound_busids)
+                bound = await asyncio.to_thread(_bound_busids)
+                current = bound | await asyncio.to_thread(export_intent_busids, agent)
+                conflicts = busids & exported & current
                 if not conflicts:
+                    if vidpids and current:
+                        logger.warning("remote USB: VM %s has a VID:PID reservation; "
+                                       "cannot safely attribute it to an export bus", vid)
                     continue
-                bus = sorted(conflicts)[0]
-                logger.warning("remote USB: tearing down local CS VM %s: bus %s is exported",
+                # Already-bound cleanup remains independent of saved assignments.
+                eligible = conflicts & bound
+                intent_only = conflicts - bound
+                if intent_only and not eligible:
+                    state = await asyncio.to_thread(load_usb_state)
+                    assignments = state.get("bus_to_vmid") or {}
+                    for candidate in sorted(intent_only):
+                        if str(assignments.get(candidate)) == str(vid):
+                            eligible.add(candidate)
+                        else:
+                            logger.warning(
+                                "remote USB: VM %s bus %s blocks export: "
+                                "no matching Client-Sim assignment", vid, candidate)
+                if not eligible:
+                    continue
+                bus = sorted(eligible)[0]
+                logger.warning("remote USB: tearing down local CS VM %s: bus %s is selected for export",
                                vid, bus)
                 result = await cs_sim.destroy_vm(agent, vid, bus=bus, protected=protected)
                 if not result.get("ok"):
@@ -3094,6 +3127,7 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     present = await asyncio.to_thread(
         scan_present_dongles, dongle_vidpids, certified_types, include_exported=False)
     exported_buses = await asyncio.to_thread(remote_usb._bound_busids)
+    exported_buses |= await asyncio.to_thread(remote_usb.export_intent_busids, agent)
     now = time.time()
 
     # 1. Reconcile: drop every tracked VM no longer on the host. Symmetric prune
@@ -3117,7 +3151,8 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     # the state file is re-tracked (present → active; absent dongle → missing +
     # countdown) instead of stranded/invisible to the teardown. Self-heals the
     # "N VMs but only M tracked, nothing sheds" case.
-    if await reconcile_vm_configs(agent, start, end, present, now, existing):
+    if await reconcile_vm_configs(
+            agent, start, end, present, now, existing, excluded_buses=exported_buses):
         state = load_usb_state()
     # 1c. Release STALE assignments: a bus mapped to a VM that no longer actually
     # passes that dongle through (VM deleted+recreated, dongle re-enumerated to a
@@ -3306,7 +3341,8 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
             continue
         # Find the same vid:pid on another present bus.
         new_bus = next((b for b, info in present.items()
-                        if info.get("vidpid") == vidpid and b != old_bus), None)
+                        if info.get("vidpid") == vidpid and b != old_bus
+                        and b not in exported_buses), None)
         if not new_bus:
             continue
         # Skip if a different VM already owns the new bus.
@@ -3734,6 +3770,9 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     # Check each present dongle.
     for bus, info in present.items():
         # Already assigned or excluded: set aside.
+        if bus in exported_buses:
+            culled["excluded"].append(bus)
+            continue
         if state["bus_to_vmid"].get(bus):
             culled["assigned"].append(bus)
             continue
@@ -4380,7 +4419,7 @@ async def _clone_and_provision(agent, vmid: int, bus: str,
     """
     # Only needed here.
     from . import pve_cmds
-    await _require_local_usb(bus)
+    await _require_local_usb(bus, agent)
     # Protected VMs and the new VM's name.
     protected = _protected_vmids(agent)
     name = _vm_name(vmid) or f"sim-{vmid}-{info.get('type', 'wireless')}"
@@ -4389,7 +4428,7 @@ async def _clone_and_provision(agent, vmid: int, bus: str,
                             pool=_sim_pool(agent), timeout=600)
     await pve_cmds.qm_set(vmid, "--onboot", "1", "--startup", "order=2,up=60",
                          protected=protected)
-    await _require_local_usb(bus)
+    await _require_local_usb(bus, agent)
     await pve_cmds.qm_set(vmid, "-usb0", f"host={bus}", protected=protected)
     # Optional VLAN NIC (usb_cfg.vlan_nic e.g. "vlan20") — best-effort.
     # Optional VLAN bridge for the NIC.
@@ -4398,7 +4437,7 @@ async def _clone_and_provision(agent, vmid: int, bus: str,
         await pve_cmds.qm_set(vmid, "-net0", f"virtio,bridge={vlan}",
                               protected=protected)
     # Start it, record the assignment, and finish setup.
-    await _require_local_usb(bus)
+    await _require_local_usb(bus, agent)
     await pve_cmds.qm_start(vmid, protected=protected)
     set_assignment(vmid, bus, image_num)
     await finish_clone(agent, vmid, name, state, bus=bus, image_num=image_num,
