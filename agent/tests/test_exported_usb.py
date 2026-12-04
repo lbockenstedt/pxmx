@@ -230,6 +230,12 @@ def test_intent_retires_reserved_guests_then_exporter_can_bind(intent_host, monk
     monkeypatch.setattr(remote_usb, "_usbip_service", lambda: None)
     monkeypatch.setattr(remote_usb, "_imported_ports", lambda **_: dict(attached))
     monkeypatch.setattr(remote_usb, "_wait_for_import", lambda key: dict(attached))
+    monkeypatch.setattr(
+        remote_usb.vhci_capacity, "ensure_capacity",
+        lambda _detach_all, run=None: {
+            "status": "unsupported", "reason": "test stub", "detached": False,
+        },
+    )
 
     def run(command, **kwargs):
         """Simulate USB/IP binding and its importer's device listing."""
