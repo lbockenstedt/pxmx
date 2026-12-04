@@ -199,6 +199,7 @@ def _identity(marker: dict) -> tuple:
 
 def _legacy_initial_report(marker: dict) -> bool:
     """Recognize only status-only reports emitted by the released first-install path."""
+    # Reject records carrying anything beyond a complete runtime-only report.
     if set(marker) != {"runtime_status", "runtime_reason", "runtime_checked_at"}:
         return False
     stamp, status, reason = (marker["runtime_checked_at"], marker["runtime_status"],
@@ -208,6 +209,7 @@ def _legacy_initial_report(marker: dict) -> bool:
         return False
     if not isinstance(reason, str):
         return False
+    # Match the released first-install and unknown-unit reports, including loaded modules.
     default = "in-tree vhci_hcd in use: no verified build; install_agent.sh has not succeeded"
     if status == "unsupported":
         return reason == default
