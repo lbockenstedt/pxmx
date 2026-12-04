@@ -581,7 +581,7 @@ async def _reclone_vm_core(agent, vid: int, source_vmid: Any = None,
         return _fail(f"no present USB bus or PCI passthrough for VM {vid}", bus)
     if not pci:
         try:
-            await usb_provision._require_local_usb(bus)
+            await usb_provision._require_local_usb(bus, agent)
         except RuntimeError as exc:
             return _fail(str(exc), bus)
 
@@ -632,6 +632,14 @@ async def _rebuild_vm(agent, vid, template, image_num, usb_cfg, bus, pci,
         pool = None
     # Destroy the old VM; fail unless it's gone or was orphaned.
     await _prog("destroying", 20)
+    # Re-check ownership right before destroying: export intent can be enabled
+    # during the async template resolution/pool/progress steps above, after the
+    # initial guard in _reclone_vm_core, and a destroyed VM can't be recovered.
+    if not pci:
+        try:
+            await usb_provision._require_local_usb(bus, agent)
+        except RuntimeError as exc:
+            return _fail(str(exc), bus)
     dr = await destroy_vm(agent, vid, bus=bus, protected=prot)
     if not dr["ok"] and not dr["orphaned"]:
         return _fail(f"destroy before reclone failed (attempt {dr.get('fails')}/3): "
@@ -658,7 +666,7 @@ async def _rebuild_vm(agent, vid, template, image_num, usb_cfg, bus, pci,
         if pci:
             await pve_cmds.qm_set(vid, "-hostpci0", f"{pci},pcie=1", protected=prot)
         else:
-            await usb_provision._require_local_usb(bus)
+            await usb_provision._require_local_usb(bus, agent)
             await pve_cmds.qm_set(vid, "-usb0", f"host={bus}", protected=prot)
         # Put the NIC on the configured VLAN bridge, if any.
         vlan = usb_cfg.get("vlan_nic")
@@ -669,7 +677,7 @@ async def _rebuild_vm(agent, vid, template, image_num, usb_cfg, bus, pci,
         phase = "starting"
         await _prog("starting", 60)
         if not pci:
-            await usb_provision._require_local_usb(bus)
+            await usb_provision._require_local_usb(bus, agent)
         await pve_cmds.qm_start(vid, prot)
     # Pass cancellation through; any other failure reports the phase it hit.
     except asyncio.CancelledError:
