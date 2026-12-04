@@ -7,11 +7,12 @@ import pytest
 from src import remote_usb
 
 
-@pytest.mark.parametrize("exported_count,failed_teardown", [
-    (0, False), (10, False), (11, False), (10, True),
+@pytest.mark.parametrize("exported_count,failed_teardown,intent", [
+    (0, False, False), (10, False, False), (11, False, False),
+    (10, True, False), (0, False, True),
 ])
 def test_local_provision_loop_clones_only_nonexported_dongles(
-        monkeypatch, exported_count, failed_teardown):
+        monkeypatch, exported_count, failed_teardown, intent):
     """Eleven physical dongles with ten exports produce exactly one local VM."""
     import asyncio
     from types import SimpleNamespace
@@ -31,6 +32,13 @@ def test_local_provision_loop_clones_only_nonexported_dongles(
         "vidpids": ["0bda:8176"], "usb_auto_provision": True,
         "image1_template_id": 100, "missing_timeout": 1,
     }}}, cs_enabled=True, hostname="sim-01")
+    if intent:
+        agent._remote_usb_config_synced = True
+        agent.config["client_simulation"]["tenant_id"] = "test"
+        agent.config["remote_usb"] = {"owner_tenant_id": "test", "exporter": {
+            "enabled": True, "address": "10.0.0.1", "allowed_clients": ["10.0.0.2"],
+            "vidpids": ["0bda:8176"],
+        }}
     monkeypatch.setattr(remote_usb, "_bound_busids", lambda: exported)
     monkeypatch.setattr(up.os, "listdir", lambda _: buses)
     monkeypatch.setattr(up.os.path, "isdir", lambda _: True)
@@ -68,8 +76,11 @@ def test_local_provision_loop_clones_only_nonexported_dongles(
 
     result = asyncio.run(up.run_provision_loop(agent))
 
-    assert result["provisioned"] == 11 - exported_count
-    assert {call.args[2] for call in clone.await_args_list} == set(buses) - exported
+    eligible = set() if intent else set(buses) - exported
+    assert result["provisioned"] == len(eligible)
+    assert {call.args[2] for call in clone.await_args_list} == eligible
+    assert up.reconcile_vm_configs.await_args.kwargs["excluded_buses"] == (
+        set(buses) if intent else exported)
     up._run_delete_gate.assert_awaited_once()
     if failed_teardown:
         assert state["vmid_to_bus"]["90001"] == "1-1"
@@ -95,6 +106,22 @@ def test_export_teardown_runs_with_auto_provision_off_and_no_dongle_config(monke
 
     teardown.assert_awaited_once_with(agent)
     assert result["torn_down"] == 1
+
+
+def test_export_teardown_respects_template_refresh_pause(monkeypatch):
+    """Template refresh blocks even otherwise unconditional export cleanup."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from src import usb_provision as up
+    teardown = AsyncMock()
+    monkeypatch.setattr(up, "_refresh_paused", True)
+    monkeypatch.setattr(up, "_teardown_exported_usb_vms", teardown)
+    result = asyncio.run(up.run_provision_loop(
+        SimpleNamespace(config={"client_simulation": {}})))
+    assert result["reason"] == "template refresh in progress"
+    teardown.assert_not_awaited()
 
 
 @pytest.mark.parametrize("role_status,expected_status", [

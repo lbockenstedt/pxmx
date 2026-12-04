@@ -627,6 +627,33 @@ def _tenant_scope_error(config: dict, agent: Any) -> str | None:
     return None
 
 
+def export_intent_busids(agent: Any) -> set[str]:
+    """Return present certified buses only for a valid hub-confirmed exporter."""
+    # Never authorize local VM retirement from unconfirmed or invalid pairing data.
+    if not getattr(agent, "_remote_usb_config_synced", False):
+        return set()
+    config = getattr(agent, "config", {}) or {}
+    remote = config.get("remote_usb") or {}
+    if not isinstance(remote, dict) or _tenant_scope_error(remote, agent):
+        return set()
+    exporter = remote.get("exporter")
+    if not isinstance(exporter, dict) or exporter.get("enabled") is not True:
+        return set()
+    allowed = _vidpids(exporter.get("vidpids"))
+    clients = exporter.get("allowed_clients")
+    if not allowed or not isinstance(clients, list) or not clients:
+        return set()
+    try:
+        _private_ipv4(exporter.get("address"))
+        for client in clients:
+            _private_ipv4(client)
+    except ValueError:
+        return set()
+    # Match the exporter's certified-device scan, before local reservations filter it.
+    from . import usb_provision
+    return set(usb_provision.scan_present_dongles(allowed))
+
+
 async def run_loop(agent: Any) -> None:
     """Periodically apply hub-confirmed USB/IP config away from the event loop."""
     while True:
