@@ -1851,14 +1851,16 @@ def _swap(marker: dict, detach_all, run, problem: str) -> dict:
 def _needs_build(marker: dict, kernel: str) -> bool:
     """Return True when a rebuild for the running kernel is due.
 
-    Due when the record names another kernel (a kernel update) or when this kernel's
-    last attempt failed at least BACKOFF_S ago. A record that names no kernel, an
-    operator-maintenance refusal, or an unfinished queued/building claim (a fence)
-    never triggers a build.
+    Due when no record exists, the record names another kernel, or this kernel's
+    last attempt failed at least BACKOFF_S ago. An existing record that names no
+    kernel, an operator-maintenance refusal, or an unfinished claim never triggers
+    a build.
     """
     recorded = marker.get("kernel")
-    if not recorded or marker.get("status") in FENCE_STATUSES:
+    if marker.get("status") in FENCE_STATUSES:
         return False
+    if not recorded:
+        return not marker and _read_marker()[0] == "absent"
     if recorded != kernel:
         return True
     checked = marker.get("checked_at")
@@ -1869,6 +1871,8 @@ def _needs_build(marker: dict, kernel: str) -> bool:
 def _build_reason(marker: dict, kernel: str) -> str:
     """Describe why a build for ``kernel`` is starting, given the record that was read."""
     old = marker.get("kernel")
+    if not old:
+        return f"no verified build for {kernel}; building one in the background (no reboot needed)"
     if old != kernel:
         return (f"verified build is for kernel {old}, running {kernel}; building a new one "
                 "from this kernel's source in the background (no reboot needed)")
