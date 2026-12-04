@@ -33,6 +33,7 @@ import hashlib
 import json
 import logging
 import lzma
+import math
 import os
 import re
 import secrets
@@ -196,6 +197,28 @@ def _identity(marker: dict) -> tuple:
             marker.get("artifact_sha256"))
 
 
+def _legacy_initial_report(marker: dict) -> bool:
+    """Recognize only status-only reports emitted by the released first-install path."""
+    if set(marker) != {"runtime_status", "runtime_reason", "runtime_checked_at"}:
+        return False
+    stamp, status, reason = (marker["runtime_checked_at"], marker["runtime_status"],
+                             marker["runtime_reason"])
+    if (isinstance(stamp, bool) or not isinstance(stamp, (int, float))
+            or (isinstance(stamp, float) and not math.isfinite(stamp))):
+        return False
+    if not isinstance(reason, str):
+        return False
+    default = "in-tree vhci_hcd in use: no verified build; install_agent.sh has not succeeded"
+    if status == "unsupported":
+        return reason == default
+    if status != "degraded":
+        return False
+    return bool(re.fullmatch(
+        r"loaded vhci_hcd is not the verified build for \S+ \(srcversion [^)]*, in-tree [^)]*\) "
+        r"and was left in place \(not force-unloaded\); " + re.escape(default), reason)
+        or re.fullmatch(r"in-tree vhci_hcd in use: .+; the VHCI build unit is not provably idle", reason))
+
+
 def _sync_path(path) -> None:
     """Flush a file or directory to stable storage by path; raise OSError on failure.
 
@@ -278,12 +301,13 @@ def save_marker(data: dict) -> bool:
         _release_lock(fd)
 
 
-def _update_marker(snapshot: dict, updates: dict) -> bool:
+def _update_marker(snapshot: dict, updates: dict, initial_kernel: str | None = None) -> bool:
     """Compare-and-set runtime fields; return False and write nothing if the build changed.
 
     ``snapshot`` is the record the caller read. A newer install or build has a different
     identity, so a stale report or repair result cannot replace it. ``None`` in
-    ``updates`` removes that field.
+    ``updates`` removes that field. An initial kernel records a retryable refusal for
+    an absent marker or a recognized legacy report, never an arbitrary incomplete record.
     """
     try:
         fd = _flock(_lock_path(MARKER_LOCK_NAME), MARKER_LOCK_WAIT_S)
@@ -303,6 +327,17 @@ def _update_marker(snapshot: dict, updates: dict) -> bool:
         if _identity(current) != _identity(snapshot):
             logger.info("VHCI runtime result dropped: the build record changed since it was read")
             return False
+        if state == "absent" and initial_kernel is None:
+            logger.warning("VHCI runtime status not written: no build record exists")
+            return False
+        if state == "ok" and not any(k in current for k in ("status", "kernel", "build_id")):
+            if initial_kernel is None or not _legacy_initial_report(current):
+                logger.warning("VHCI runtime status not written: incomplete build record")
+                return False
+        if initial_kernel is not None and (state == "absent" or _legacy_initial_report(current)):
+            current.update({"status": "unsupported", "kernel": initial_kernel,
+                            "checked_at": time.time(), "build_id": _new_build_id(),
+                            "reason": "VHCI build not possible: build unit status unknown"})
         for name, value in updates.items():
             if value is None:
                 current.pop(name, None)
@@ -599,7 +634,8 @@ def _fence_matches(token: str) -> bool:
     return state == "ok" and fence.get("token") == token
 
 
-def _record_unsupported(kernel: str, problem: str, initial_only: bool = False) -> None:
+def _record_unsupported(kernel: str, problem: str, initial_only: bool = False,
+                        first_attempt: bool = False) -> None:
     """Persist an explicit unsupported record when no build could be queued on this host.
 
     Compare-and-set on the record read first: a concurrent claim, a fence or a verified
@@ -607,7 +643,8 @@ def _record_unsupported(kernel: str, problem: str, initial_only: bool = False) -
     let _needs_build retry after the normal backoff, once systemd or cgroup v2 support
     appears. ``initial_only`` writes only over a marker that names no kernel and no status
     (a first install, possibly with runtime fields), so an existing build record is never
-    replaced by it.
+    replaced by it. ``first_attempt`` additionally requires an absent marker or a known
+    legacy report at the moment of the write.
     """
     if _block_reason() is not None:
         return
@@ -628,14 +665,17 @@ def _record_unsupported(kernel: str, problem: str, initial_only: bool = False) -
         return
     try:
         # Preserve a claim or install that arrived while this refusal was being prepared.
-        if _block_reason() is None and _identity(load_marker()) == _identity(snapshot):
+        state, current = _read_marker()
+        eligible = state == "absent" or (state == "ok" and _legacy_initial_report(current))
+        if (_block_reason() is None and _identity(current) == _identity(snapshot)
+                and (not first_attempt or eligible)):
             _write_marker_file(record)
     finally:
         _release_lock(fd)
 
 
 def schedule_build(kernel: str, run=_run, reason: str = "", fields: dict | None = None,
-                   lock_wait: float = SCHEDULE_LOCK_WAIT_S) -> dict:
+                   lock_wait: float = SCHEDULE_LOCK_WAIT_S, initial: bool = False) -> dict:
     """Queue one supervised build; return {"status", "reason"} and never run DKMS here.
 
     status is one of queued, busy, unknown, fenced, unavailable. Independent schedulers
@@ -650,17 +690,17 @@ def schedule_build(kernel: str, run=_run, reason: str = "", fields: dict | None 
     if lock is None:
         return {"status": "busy", "reason": "another process is scheduling the VHCI build"}
     try:
-        return _schedule_locked(kernel, run, reason, fields or {})
+        return _schedule_locked(kernel, run, reason, fields or {}, initial)
     finally:
         _release_lock(lock)
 
 
-def _schedule_locked(kernel: str, run, reason: str, fields: dict) -> dict:
+def _schedule_locked(kernel: str, run, reason: str, fields: dict, initial: bool = False) -> dict:
     """Claim the marker durably, then launch the unit; runs under the schedule lock."""
     # Step 1: systemd must support the supervised unit, else fail closed (no in-process build).
     problem = _systemd_problem(run)
     if problem:
-        _record_unsupported(kernel, problem)
+        _record_unsupported(kernel, problem, first_attempt=initial)
         return {"status": "unavailable", "reason": problem}
     # Step 2: the unit must be provably idle.
     state, detail = _unit_state(run)
@@ -668,7 +708,8 @@ def _schedule_locked(kernel: str, run, reason: str, fields: dict) -> dict:
         if state == "unknown":
             # A first install with an unknown unit must leave a retryable record: with no kernel
             # on file _needs_build never fires, so the host would never retry. No claim, no launch.
-            _record_unsupported(kernel, f"build unit status unknown ({detail})", initial_only=True)
+            _record_unsupported(kernel, f"build unit status unknown ({detail})",
+                                initial_only=True, first_attempt=initial)
         return {"status": state, "reason": f"{detail}; no second build is started"}
     # Step 3: a fence, a corrupt record, or an unfinished claim with an idle unit blocks the build.
     # The legacy claim (no fence file) still fails closed on its own status.
@@ -691,7 +732,26 @@ def _schedule_locked(kernel: str, run, reason: str, fields: dict) -> dict:
              "build_id": _new_build_id(), "build_token": token,
              "reason": f"verified module build for {kernel} queued in {BUILD_UNIT}"}
     claim.update(fields)
-    if not save_marker(claim):
+    if initial:
+        # Recheck the complete first-attempt record and fence under the same lock as the write.
+        try:
+            fd = _flock(_lock_path(MARKER_LOCK_NAME), MARKER_LOCK_WAIT_S)
+        except OSError as exc:
+            return {"status": "unavailable", "reason": f"cannot lock the build record: {exc}"}
+        if fd is None:
+            return {"status": "busy", "reason": "the build record lock is busy"}
+        try:
+            state, current = _read_marker()
+            if (_read_fence()[0] != "absent" or
+                    not (state == "absent" or (state == "ok" and _legacy_initial_report(current)))):
+                return {"status": "busy", "reason": "the initial build record changed; nothing started"}
+            if state == "ok":
+                logger.warning("recovering a legacy VHCI runtime-only first-install report")
+            if not _write_marker_file(claim):
+                return {"status": "unavailable", "reason": "the build claim could not be recorded; nothing started"}
+        finally:
+            _release_lock(fd)
+    elif not save_marker(claim):
         return {"status": "unavailable", "reason": "the build claim could not be recorded; nothing started"}
     try:
         _create_fence({"token": token, "kernel": kernel, "build_id": claim["build_id"], "unit": BUILD_UNIT})
@@ -1539,14 +1599,15 @@ def _install_locked(run) -> dict:
                 logger.warning("cannot remove completed VHCI source work directory %s: %s", work, exc)
 
 
-def _report(marker: dict, status: str, reason: str, detached: bool = False) -> dict:
+def _report(marker: dict, status: str, reason: str, detached: bool = False,
+            initial_kernel: str | None = None) -> dict:
     """Record a runtime status when it changes, if the build record is still the one read.
 
     A stale snapshot (a newer install or build landed since) is never written back.
     """
     if (marker.get("runtime_status"), marker.get("runtime_reason")) != (status, reason):
         updates = {"runtime_status": status, "runtime_reason": reason, "runtime_checked_at": time.time()}
-        if _update_marker(marker, updates):
+        if _update_marker(marker, updates, initial_kernel):
             marker.update(updates)
             log = logger.info if status == "active" else logger.warning
             log("vhci_hcd capacity %s: %s", status, reason)
@@ -1852,15 +1913,15 @@ def _needs_build(marker: dict, kernel: str) -> bool:
     """Return True when a rebuild for the running kernel is due.
 
     Due when no record exists, the record names another kernel, or this kernel's
-    last attempt failed at least BACKOFF_S ago. An existing record that names no
-    kernel, an operator-maintenance refusal, or an unfinished claim never triggers
-    a build.
+    last attempt failed at least BACKOFF_S ago. Known legacy first-install runtime
+    reports also qualify; other records without a kernel, maintenance refusals and
+    unfinished claims do not.
     """
     recorded = marker.get("kernel")
     if marker.get("status") in FENCE_STATUSES:
         return False
     if not recorded:
-        return not marker and _read_marker()[0] == "absent"
+        return _legacy_initial_report(marker) or (not marker and _read_marker()[0] == "absent")
     if recorded != kernel:
         return True
     checked = marker.get("checked_at")
@@ -1891,7 +1952,8 @@ def _start_build(marker: dict, kernel: str, run, runtime_reason: str | None = No
     if runtime_reason is not None:
         fields = {"runtime_status": "degraded", "runtime_reason": f"{runtime_reason}; {reason}",
                   "runtime_checked_at": time.time()}
-    result = schedule_build(kernel, run, reason, fields, lock_wait=IMPORTER_SCHEDULE_WAIT_S)
+    result = schedule_build(kernel, run, reason, fields, lock_wait=IMPORTER_SCHEDULE_WAIT_S,
+                            initial=not marker.get("kernel"))
     if result["status"] == "queued":
         return True, reason
     return False, f"{reason}; not started ({result['status']}): {result['reason']}"
@@ -2029,7 +2091,7 @@ def ensure_capacity(detach_all, run=_run) -> dict:
         if state == "unknown":
             # Do not leave summary() showing unknown or a stale "active"; the CAS drops this
             # write if a newer claim or build record has landed since the read.
-            _report(load_marker(), "degraded", why)
+            _report(load_marker(), "degraded", why, initial_kernel=_kernel())
         return _load_unverified(run, None, why, allow_modprobe=False)
     try:
         lock = _flock(_lock_path(BUILD_LOCK_NAME), 0)
