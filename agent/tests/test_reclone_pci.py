@@ -6,6 +6,9 @@ import os
 import sys
 import types
 from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
 
 os.environ.setdefault("LM_DEP_GUARD_DISABLE", "1")
 
@@ -28,6 +31,24 @@ def _load(modname, fname):
 _load("usb_state_store", "usb_state_store.py")
 _load("usb_quarantine", "usb_quarantine.py")
 _load("usb_resource_gate", "usb_resource_gate.py")
+# Stub the relative remote_usb import used by usb_provision's guards: no bound
+# buses, and bus 1-2 is export-intended only while the SAME agent has the flag.
+_remote = types.ModuleType("pxmx_agent_src_rpci.remote_usb")
+
+
+def _bound_busids():
+    """Stub: no USB/IP bindings exist on this test host."""
+    return set()
+
+
+def _export_intent_busids(agent):
+    """Stub: bus 1-2 is export-intended only when the agent's flag is set."""
+    return {"1-2"} if getattr(agent, "usb_export_intent", False) else set()
+
+
+_remote._bound_busids = _bound_busids
+_remote.export_intent_busids = _export_intent_busids
+sys.modules["pxmx_agent_src_rpci.remote_usb"] = _remote
 _prov = _load("usb_provision", "usb_provision.py")
 
 _pve = types.ModuleType("pxmx_agent_src_rpci.pve_cmds")
@@ -153,3 +174,69 @@ def test_held_controller_is_not_offered_to_the_provisioner(monkeypatch):
     finally:
         _prov.release_pci_hold(PCI)
     assert "05:00.0" in used
+
+
+USB_BUS = "1-2"
+
+
+@pytest.mark.parametrize("phase", [
+    "not_enabled", "already_enabled", "during_template", "during_clone", "after_usb0"])
+def test_usb_reclone_respects_export_intent_enabled_at_each_phase(monkeypatch, phase):
+    """A USB reclone must stop once export intent appears on its own agent.
+
+    The intent flag is flipped at one phase per case; the real
+    ``_require_local_usb`` reads it from the agent passed to
+    ``_reclone_vm_core``. Expected protection: ``already_enabled`` refuses
+    before anything runs; ``during_template`` is caught by the fresh guard
+    before destroy; ``during_clone`` and ``after_usb0`` skip -usb0/start.
+    ``not_enabled`` is the control: the same path succeeds."""
+    calls = _setup(monkeypatch, {"usb0": f"host={USB_BUS}"})
+    monkeypatch.setattr(_cs.os.path, "isdir", lambda p: True)
+    agent = _Agent()
+    agent.usb_export_intent = phase == "already_enabled"
+
+    async def resolve(configured):
+        """Template resolution; the export may begin here."""
+        if phase == "during_template":
+            agent.usb_export_intent = True
+        return 101
+
+    async def clone(*args, **kwargs):
+        """Template clone; the export may begin here."""
+        if phase == "during_clone":
+            agent.usb_export_intent = True
+
+    async def qm_set(vid, *args, **kwargs):
+        """Record qm_set calls; the export may begin right after -usb0."""
+        calls["set"].append(args)
+        if phase == "after_usb0" and args and args[0] == "-usb0":
+            agent.usb_export_intent = True
+
+    destroy = AsyncMock(return_value={"ok": True, "orphaned": False,
+                                      "bus": None, "kind": "qemu"})
+    clone_mock = AsyncMock(side_effect=clone)
+    start = AsyncMock()
+    monkeypatch.setattr(_prov, "_resolve_template_vmid", resolve)
+    monkeypatch.setattr(_cs, "destroy_vm", destroy)
+    monkeypatch.setattr(_pve, "qm_clone", clone_mock, raising=False)
+    monkeypatch.setattr(_pve, "qm_start", start, raising=False)
+    monkeypatch.setattr(_pve, "qm_set", qm_set, raising=False)
+
+    result = asyncio.run(_cs._reclone_vm_core(
+        agent, VID, None, prot=set(), emit_progress=False))
+
+    if phase == "not_enabled":
+        assert result["ok"] is True and result["bus"] == USB_BUS
+        start.assert_awaited_once()
+        return
+    assert result["ok"] is False
+    assert "exported through USB/IP" in result["error"]
+    usb0_set = any(a and a[0] == "-usb0" for a in calls["set"])
+    assert usb0_set is (phase == "after_usb0")  # only the late export lets -usb0 through
+    start.assert_not_awaited()
+    if phase in ("already_enabled", "during_template"):
+        destroy.assert_not_awaited()  # fresh guard stops before destruction
+        clone_mock.assert_not_awaited()
+    else:
+        destroy.assert_awaited_once()  # the VM was destroyed before the export began
+        clone_mock.assert_awaited_once()

@@ -2408,12 +2408,14 @@ def scan_present_dongles(dongle_vidpids: Set[str],
     return out
 
 
-async def _require_local_usb(bus: str, agent=None) -> None:
-    """Reject a USB bus that USB/IP owns, including exports begun mid-clone."""
+async def _require_local_usb(bus: str, agent) -> None:
+    """Reject a USB bus that USB/IP owns, including exports begun mid-clone.
+
+    ``agent`` is required: the export intent lives on it, so a caller that
+    omits it would silently skip the intent check (the bug this guards)."""
     from .remote_usb import _bound_busids, export_intent_busids
-    owned = await asyncio.to_thread(_bound_busids)
-    if agent is not None:
-        owned |= await asyncio.to_thread(export_intent_busids, agent)
+    owned = (await asyncio.to_thread(_bound_busids)
+             | await asyncio.to_thread(export_intent_busids, agent))
     if bus in owned:
         raise RuntimeError(f"USB bus {bus} is exported through USB/IP")
 

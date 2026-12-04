@@ -111,9 +111,10 @@ def test_teardown_without_exports_or_cs_role_does_not_inspect_vms(monkeypatch, e
 def test_imported_bus_remains_available_to_local_vms(monkeypatch):
     """An importer vhci bus is local-usable unless it is itself re-exported."""
     monkeypatch.setattr(remote_usb, "_bound_busids", lambda: {"1-1"})
-    asyncio.run(up._require_local_usb("5-1"))
+    agent = SimpleNamespace(config={})
+    asyncio.run(up._require_local_usb("5-1", agent))
     with pytest.raises(RuntimeError, match="exported"):
-        asyncio.run(up._require_local_usb("1-1"))
+        asyncio.run(up._require_local_usb("1-1", agent))
 
 
 @pytest.mark.parametrize("export_phase", ["before_clone", "during_clone", "before_start"])
