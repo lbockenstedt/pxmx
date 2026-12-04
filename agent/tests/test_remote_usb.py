@@ -5,6 +5,15 @@ import subprocess
 import pytest
 
 from src import remote_usb
+from src import vhci_capacity
+
+
+@pytest.fixture(autouse=True)
+def _stub_vhci_capacity(monkeypatch):
+    """Keep importer tests off the host: no marker writes, no modprobe, no sysfs."""
+    monkeypatch.setattr(vhci_capacity, "ensure_capacity", lambda detach_all, run=None: {
+        "status": "unsupported", "reason": "test stub", "detached": False})
+    monkeypatch.setattr(vhci_capacity, "summary", lambda: {"status": "unsupported"})
 
 
 @pytest.mark.parametrize("exported_count,failed_teardown,intent", [
@@ -377,16 +386,17 @@ def test_importer_error_reports_remaining_attachments(monkeypatch):
     "       5-1 -> usbip://172.16.4.10:3240/1-2\n"
     "           -> remote bus/dev 001/002\n",
 ])
-def test_imported_ports_map_remote_busids_to_vhci_ports(source):
+@pytest.mark.parametrize("port", [0, 239])
+def test_imported_ports_map_remote_busids_to_vhci_ports(source, port):
     """Map each kernel vhci port to the corresponding remote source."""
     output = (
         "Imported USB devices\n"
         "====================\n"
-        "Port 00: <Port in Use> at High Speed(480Mbps)\n"
+        f"Port {port:02d}: <Port in Use> at High Speed(480Mbps)\n"
         + source
     )
     assert remote_usb.parse_imported_ports(output) == {
-        "172.16.4.10/1-2": 0,
+        "172.16.4.10/1-2": port,
     }
 
 
@@ -519,6 +529,61 @@ def test_import_verification_waits_boundedly_for_kernel_enumeration(monkeypatch,
         with pytest.raises(RuntimeError, match="attach verification failed"):
             remote_usb._wait_for_import(key)
         assert clock[0] == 5
+
+
+def _fake_detach_clock(monkeypatch, reads):
+    """Replace usbip detach and port reads with fakes driven by a fake clock."""
+    clock = [0.0]
+    detaches = []
+    results = iter(reads)
+
+    def fake_run(argv, *, timeout=None, **_):
+        """Record each detach call instead of running usbip."""
+        detaches.append((argv, timeout))
+
+    def fake_ports():
+        """Return the next scripted usbip port listing; raise if an exception is queued."""
+        value = next(results)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    monkeypatch.setattr(remote_usb, "_imported_ports", fake_ports)
+    monkeypatch.setattr(remote_usb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(remote_usb.time, "sleep",
+                        lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    return clock, detaches
+
+
+def test_detach_all_imports_waits_for_ports_to_clear(monkeypatch):
+    """A port still listed right after detach is awaited, and detaches use exact args."""
+    clock, detaches = _fake_detach_clock(monkeypatch, [{"1-7": 0}, {}])
+
+    remote_usb._detach_all_imports({"172.16.4.10/1-7": 0, "172.16.4.11/1-8": 1})
+
+    assert detaches == [
+        (["usbip", "detach", "-p", "0"], 15),
+        (["usbip", "detach", "-p", "1"], 15),
+    ]
+    assert clock[0] == 0.25
+
+
+def test_detach_all_imports_raises_when_ports_stay_attached(monkeypatch):
+    """A port that never clears fails at the 5 second deadline."""
+    clock, _ = _fake_detach_clock(monkeypatch, [{"1-7": 0}] * 100)
+
+    with pytest.raises(RuntimeError, match="still attached after detach"):
+        remote_usb._detach_all_imports({"172.16.4.10/1-7": 0})
+    assert clock[0] == 5
+
+
+def test_detach_all_imports_propagates_port_query_failure(monkeypatch):
+    """An error from usbip port is raised, not treated as an empty listing."""
+    _fake_detach_clock(monkeypatch, [RuntimeError("usbip port returned 1: boom")])
+
+    with pytest.raises(RuntimeError, match="usbip port returned 1: boom"):
+        remote_usb._detach_all_imports({"172.16.4.10/1-7": 0})
 
 
 def test_firewall_only_accepts_exact_paired_private_peer():
@@ -672,7 +737,10 @@ def test_reconcile_importer_detaches_live_usbip_when_state_is_empty(monkeypatch)
     """Even with empty saved state, a live imported port is detected and detached."""
     # Simulate usbip port reporting one device at port 1, then empty after detach.
     live = {"172.16.4.10/1-2": 1}
+    capacity_checks = []
     monkeypatch.setattr(remote_usb, "_imported_ports", lambda **_kwargs: dict(live))
+    monkeypatch.setattr(vhci_capacity, "ensure_capacity",
+                        lambda detach_all, run=None: capacity_checks.append(True))
     commands = []
 
     def fake_run(argv, **kwargs):
@@ -690,6 +758,52 @@ def test_reconcile_importer_detaches_live_usbip_when_state_is_empty(monkeypatch)
     assert any(
         cmd[:3] == ["usbip", "detach", "-p"] for cmd in commands
     ), "expected a usbip detach command for the live port"
+    assert not capacity_checks, "disabled importer should not monitor VHCI capacity"
+
+
+def test_reconcile_importer_monitors_capacity_when_no_devices_are_available(monkeypatch):
+    """Configured importing keeps the VHCI monitor active when no device is approved and present."""
+    monkeypatch.setattr(remote_usb, "_imported_ports", lambda **_kwargs: {})
+    monkeypatch.setattr(remote_usb, "_run", lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 0, "Exportable USB devices\n", ""))
+    capacity_checks = []
+    monkeypatch.setattr(vhci_capacity, "ensure_capacity",
+                        lambda detach_all, run=None: capacity_checks.append(True))
+
+    count, state = remote_usb._reconcile_importer(
+        [{"address": "172.16.4.10", "vidpids": ["0bda:8176"]}],
+        {"attached": {}},
+    )
+
+    assert count == 0
+    assert state["attached"] == {}
+    assert capacity_checks == [True]
+
+
+def test_reconcile_importer_monitors_capacity_after_source_discovery_failure(monkeypatch):
+    """Configured importing still checks VHCI after fail-closed cleanup of unavailable sources."""
+    monkeypatch.setattr(remote_usb, "_imported_ports", lambda **_kwargs: {})
+
+    def fake_run(argv, **kwargs):
+        """Raise for source discovery to simulate an offline peer."""
+        if argv[:3] == ["usbip", "list", "-r"]:
+            raise RuntimeError("peer offline")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote_usb, "_run", fake_run)
+    capacity_checks = []
+    monkeypatch.setattr(vhci_capacity, "ensure_capacity",
+                        lambda detach_all, run=None: capacity_checks.append(True))
+    state = {"attached": {}}
+
+    with pytest.raises(RuntimeError, match="peer offline"):
+        remote_usb._reconcile_importer(
+            [{"address": "172.16.4.10", "vidpids": ["0bda:8176"]}],
+            state,
+        )
+
+    assert state["attached"] == {}
+    assert capacity_checks == [True]
 
 
 def test_reconcile_skips_disabled_fast_path_with_live_import(monkeypatch):
