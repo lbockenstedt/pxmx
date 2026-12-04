@@ -283,15 +283,16 @@ def test_artifact_version_must_match_marker(host, intree):
     assert vc._artifact_problem(_installed_marker(), _run_factory([])) is None
 
 
-def test_secure_boot_and_enforcement_detection(tmp_path):
+def test_secure_boot_and_enforcement_detection(tmp_path, monkeypatch):
     """Secure Boot is read from the EFI variable; enforcement fails closed when unknown."""
+    monkeypatch.setattr(vc, "EFI_ROOT", tmp_path)
     enabled = tmp_path / "sb"
     enabled.write_bytes(b"\x06\x00\x00\x00\x01")
     disabled = tmp_path / "sb0"
     disabled.write_bytes(b"\x06\x00\x00\x00\x00")
     assert vc.secure_boot_enabled(enabled) is True
     assert vc.secure_boot_enabled(disabled) is False
-    assert vc.secure_boot_enabled(tmp_path / "absent") is False
+    assert vc.secure_boot_enabled(tmp_path / "absent", tmp_path / "non-efi") is False
     efi_root = tmp_path / "efi"
     efi_root.mkdir()
     assert vc.secure_boot_enabled(tmp_path / "absent", efi_root) is None
