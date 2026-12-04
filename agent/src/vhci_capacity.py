@@ -209,7 +209,7 @@ def _legacy_initial_report(marker: dict) -> bool:
         return False
     if not isinstance(reason, str):
         return False
-    # Match the released first-install and unknown-unit reports, including loaded modules.
+    # The old agent wrote these for both missing and empty records; their origins are indistinguishable.
     default = "in-tree vhci_hcd in use: no verified build; install_agent.sh has not succeeded"
     if status == "unsupported":
         return reason == default
