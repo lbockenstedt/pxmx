@@ -1607,7 +1607,9 @@ def _report(marker: dict, status: str, reason: str, detached: bool = False,
 
     A stale snapshot (a newer install or build landed since) is never written back.
     """
-    if (marker.get("runtime_status"), marker.get("runtime_reason")) != (status, reason):
+    # A legacy first-install report must still reach _update_marker so its CAS and checks can write the record.
+    legacy_initial = initial_kernel is not None and _legacy_initial_report(marker)
+    if (marker.get("runtime_status"), marker.get("runtime_reason")) != (status, reason) or legacy_initial:
         updates = {"runtime_status": status, "runtime_reason": reason, "runtime_checked_at": time.time()}
         if _update_marker(marker, updates, initial_kernel):
             marker.update(updates)
