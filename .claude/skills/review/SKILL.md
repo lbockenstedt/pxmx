@@ -165,6 +165,13 @@ example `<session folder>/files/review/<repo>`).
    - Amend the commit, then go back to step 2.
    - If a reject is wrong, add the evidence to the commit message or a code
      comment rather than ignoring it. AB's reviewers will raise it too.
+     For a reject based only on a fail-safe corner case, open a separate
+     issue, record why it is a follow-up under rule 1.9, and ask the reviewer
+     to reconsider using regenerated AB prompts; do not start a fix for the
+     corner case. An invalid reject does not count as a scored remediation
+     round; retry it once, then stop and report if it remains invalid.
+     An invalid reject is not an approval: both panels still need an `Approve`
+     at the unchanged confidence bar before a normal push.
    - On a fix for a live outage (fleet rule 1.7), read every critique from
      both panels, `Approve` ones included, and sort each concrete finding.
      A regression the fix brings in, a security hole or a cross-tenant leak
