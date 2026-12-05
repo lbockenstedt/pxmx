@@ -1558,6 +1558,26 @@ def _finishing_worker(sysd, outcomes, status="installed", **extra):
     sysd.on_launch = on_launch
 
 
+def test_existing_importer_without_marker_queues_one_initial_build(host, monkeypatch, intree):
+    """An agent upgraded without rerunning its installer must prepare VHCI once."""
+    sysd, attempts = FakeSystemd(host, monkeypatch), []
+    _finishing_worker(sysd, attempts)
+    run = sysd.wrap(_run_factory([]))
+    result = vc.ensure_capacity(_detach_recorder([]), run)
+    assert result["status"] == "degraded" and "building" in result["reason"]
+    assert len(attempts) == 1 and len(sysd.launches) == 1
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert len(sysd.launches) == 1
+
+
+def test_existing_empty_record_is_not_treated_as_missing(host, monkeypatch):
+    """An existing but incomplete record is not a fresh installation."""
+    sysd = FakeSystemd(host, monkeypatch)
+    vc.save_marker({})
+    vc.ensure_capacity(_detach_recorder([]), sysd.wrap(_run_factory([])))
+    assert not sysd.launches
+
+
 def test_changed_kernel_queues_one_build_then_activates(host, monkeypatch, intree):
     """A kernel update queues exactly one unit build; the next pass activates it."""
     # The loaded module is an older unverified build, not the in-tree file (whose srcversion is ORIGINAL_SRC).
