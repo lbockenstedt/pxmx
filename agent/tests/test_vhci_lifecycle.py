@@ -802,6 +802,151 @@ def test_unknown_unit_state_is_persisted_as_degraded(sysd, host, monkeypatch, pr
     assert sysd.launches == []
 
 
+def test_existing_importer_recovers_from_initial_unknown_unit(sysd, host, monkeypatch):
+    """A transient first status failure must not permanently suppress the first build."""
+    _in_tree_setup(host, monkeypatch)
+    broken = _unit_status_unknown(sysd)
+    run = sysd.wrap(_run_factory([]))
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert vc.summary()["status"] == "degraded"
+    first = vc.load_marker()
+    assert first["status"] == "unsupported" and first["kernel"] == KERNEL
+    broken["broken"] = False
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert not sysd.launches
+    first["checked_at"] -= vc.BACKOFF_S + 1
+    vc.save_marker(first)
+    vc.ensure_capacity(_detach_recorder([]), run)
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert len(sysd.launches) == 1
+
+
+@pytest.mark.parametrize("existing", [{}, {"reason": "incomplete record"}])
+def test_unknown_unit_does_not_make_an_existing_incomplete_record_retryable(
+        sysd, host, monkeypatch, existing):
+    """An incomplete existing record is not a first attempt, even after a status failure."""
+    _in_tree_setup(host, monkeypatch)
+    vc.save_marker(existing)
+    broken = _unit_status_unknown(sysd)
+    run = sysd.wrap(_run_factory([]))
+    vc.ensure_capacity(_detach_recorder([]), run)
+    broken["broken"] = False
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert not sysd.launches
+    assert vc.load_marker() == existing
+
+
+@pytest.mark.parametrize(("status", "reason"), [
+    ("unsupported", "in-tree vhci_hcd in use: no verified build; install_agent.sh has not succeeded"),
+    ("degraded", "loaded vhci_hcd is not the verified build for 7.0.14-31-pve "
+     "(srcversion ABC, in-tree DEF) and was left in place (not force-unloaded); "
+     "in-tree vhci_hcd in use: no verified build; install_agent.sh has not succeeded"),
+    ("degraded", "in-tree vhci_hcd in use: systemctl cannot report the build unit status; "
+     "the VHCI build unit is not provably idle"),
+])
+def test_existing_importer_recovers_legacy_runtime_only_report(sysd, host, monkeypatch, status, reason):
+    """Released agents could save these status-only records before the first build."""
+    _in_tree_setup(host, monkeypatch)
+    vc.save_marker({"runtime_status": status, "runtime_reason": reason, "runtime_checked_at": 1.0})
+    run = sysd.wrap(_run_factory([]))
+    vc.ensure_capacity(_detach_recorder([]), run)
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert len(sysd.launches) == 1
+
+
+def test_arbitrary_runtime_only_record_is_not_treated_as_legacy(sysd, host, monkeypatch):
+    """An incomplete record with no known legacy report is never an initial build."""
+    _in_tree_setup(host, monkeypatch)
+    vc.save_marker({"runtime_status": "degraded", "runtime_reason": "operator note",
+                    "runtime_checked_at": 1.0})
+    vc.ensure_capacity(_detach_recorder([]), sysd.wrap(_run_factory([])))
+    assert not sysd.launches
+
+
+def test_legacy_report_records_unknown_unit_then_retries(sysd, host, monkeypatch):
+    """A later unknown unit is shown and retried without losing legacy recovery."""
+    _in_tree_setup(host, monkeypatch)
+    vc.save_marker({"runtime_status": "unsupported",
+                    "runtime_reason": "in-tree vhci_hcd in use: no verified build; "
+                                      "install_agent.sh has not succeeded",
+                    "runtime_checked_at": 1.0})
+    broken = _unit_status_unknown(sysd)
+    run = sysd.wrap(_run_factory([]))
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert vc.summary()["status"] == "degraded" and not sysd.launches
+    marker = vc.load_marker()
+    assert marker["status"] == "unsupported" and marker["kernel"] == KERNEL
+    broken["broken"] = False
+    marker["checked_at"] -= vc.BACKOFF_S + 1
+    vc.save_marker(marker)
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert len(sysd.launches) == 1
+
+
+@pytest.mark.parametrize("replacement", [
+    {},
+    {"runtime_status": "degraded", "runtime_reason": "operator note", "runtime_checked_at": 1.0},
+    {"status": "installed", "kernel": KERNEL, "build_id": "new"},
+])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_initial_build_does_not_replace_changed_record(sysd, host, monkeypatch, replacement, legacy):
+    """Recheck eligibility under the marker lock immediately before writing the claim."""
+    _in_tree_setup(host, monkeypatch)
+    if legacy:
+        vc.save_marker({"runtime_status": "unsupported",
+                        "runtime_reason": "in-tree vhci_hcd in use: no verified build; "
+                                          "install_agent.sh has not succeeded",
+                        "runtime_checked_at": 1.0})
+    original = vc._sync_state_dirs
+
+    def replace_before_claim():
+        """Simulate another process writing a different record while scheduling."""
+        original()
+        vc.save_marker(replacement)
+
+    monkeypatch.setattr(vc, "_sync_state_dirs", replace_before_claim)
+    vc.ensure_capacity(_detach_recorder([]), sysd.wrap(_run_factory([])))
+    assert not sysd.launches and vc.load_marker() == replacement
+
+
+def test_initial_unsupported_does_not_replace_changed_incomplete_record(sysd, host, monkeypatch):
+    """A prerequisite failure cannot turn a concurrent incomplete record into a retry."""
+    _in_tree_setup(host, monkeypatch)
+
+    def unsupported_after_write(run):
+        """Create an incomplete record before the prerequisite failure is recorded."""
+        vc.save_marker({})
+        return "systemd unsupported"
+
+    monkeypatch.setattr(vc, "_systemd_problem", unsupported_after_write)
+    vc.ensure_capacity(_detach_recorder([]), sysd.wrap(_run_factory([])))
+    assert not sysd.launches and vc.load_marker() == {}
+
+
+@pytest.mark.parametrize("stamp", [True, float("nan"), float("inf"), "1"])
+def test_invalid_legacy_timestamps_do_not_authorize_build(sysd, host, monkeypatch, stamp):
+    """Malformed runtime-only records must not authorize an initial build."""
+    _in_tree_setup(host, monkeypatch)
+    vc.save_marker({"runtime_status": "unsupported",
+                    "runtime_reason": "in-tree vhci_hcd in use: no verified build; "
+                                      "install_agent.sh has not succeeded",
+                    "runtime_checked_at": stamp})
+    vc.ensure_capacity(_detach_recorder([]), sysd.wrap(_run_factory([])))
+    assert not sysd.launches
+
+
+def test_legacy_report_with_fence_never_starts_build(sysd, host, monkeypatch):
+    """A legacy-looking report does not override the durable fence."""
+    _in_tree_setup(host, monkeypatch)
+    vc.save_marker({"runtime_status": "unsupported",
+                    "runtime_reason": "in-tree vhci_hcd in use: no verified build; "
+                                      "install_agent.sh has not succeeded",
+                    "runtime_checked_at": 1.0})
+    _fence_file().write_text("{}")
+    vc.ensure_capacity(_detach_recorder([]), sysd.wrap(_run_factory([])))
+    assert not sysd.launches and _fence_file().exists()
+
+
 def test_unknown_unit_state_does_not_overwrite_a_newer_claim(sysd, host, monkeypatch):
     """The degraded write is a CAS: a claim that lands after the read is kept."""
     _in_tree_setup(host, monkeypatch)
