@@ -883,6 +883,40 @@ def test_legacy_report_records_unknown_unit_then_retries(sysd, host, monkeypatch
     assert len(sysd.launches) == 1
 
 
+def test_legacy_degraded_unknown_unit_report_is_recorded_as_unsupported(sysd, host, monkeypatch):
+    """A legacy degraded report with the unknown-unit reason is still recorded as unsupported.
+
+    Regression: _report skipped the write because its runtime status and reason were unchanged,
+    so the retryable unsupported record and its checked_at were never written.
+    """
+    _in_tree_setup(host, monkeypatch)
+    unknown_reason = ("in-tree vhci_hcd in use: systemctl cannot report the build unit status; "
+                      "the VHCI build unit is not provably idle")
+    vc.save_marker({"runtime_status": "degraded", "runtime_reason": unknown_reason,
+                    "runtime_checked_at": 1.0})
+    broken = _unit_status_unknown(sysd)
+    run = sysd.wrap(_run_factory([]))
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert not sysd.launches
+    first = vc.load_marker()
+    assert first["status"] == "unsupported" and first["kernel"] == KERNEL and first["checked_at"]
+    # Still unknown on a second reconcile: no launch, and checked_at is not refreshed.
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert not sysd.launches
+    assert vc.load_marker()["checked_at"] == first["checked_at"]
+    # systemd recovers, but still inside the backoff: nothing is launched.
+    broken["broken"] = False
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert not sysd.launches
+    # After the backoff, two reconciles launch exactly one build.
+    marker = vc.load_marker()
+    marker["checked_at"] -= vc.BACKOFF_S + 1
+    vc.save_marker(marker)
+    vc.ensure_capacity(_detach_recorder([]), run)
+    vc.ensure_capacity(_detach_recorder([]), run)
+    assert len(sysd.launches) == 1
+
+
 @pytest.mark.parametrize("replacement", [
     {},
     {"runtime_status": "degraded", "runtime_reason": "operator note", "runtime_checked_at": 1.0},
