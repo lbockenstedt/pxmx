@@ -1,7 +1,7 @@
 ---
 name: cloud-coder
 description: >
-  Cloud coder, rung 1 of the fleet coding ladder (costs AI credits): the first coding rung, for any scoped task: an exact spec with named files, the change and the test command. Measured Nov 2026 on Haiku 5.5: passed 2 of 3 real fleet fixes at about $0.02 each, as many as Opus.
+  Cloud coder, rung 1 of the fleet cloud coding ladder (costs AI credits): for local CLI sessions, the first cloud fallback when local work is unsuitable, unavailable or fails once. Requires an exact spec with named files, the change and the test command. Measured Nov 2026 on Haiku 5.5: passed 2 of 3 real fleet fixes at about $0.02 each, as many as Opus.
   The coordinator gives absolute paths, the exact change and the test
   command, runs it in the background, and reviews the diff. Not for design,
   cross-service diagnosis, security, auth, tenant or credential code, or live
