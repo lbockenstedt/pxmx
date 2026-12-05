@@ -113,10 +113,17 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
      - a breach of these rules in new or changed lines (rule 8's size
        budget is a guide, not a breach).
 
-     Everything else is a follow-up, never a reason to Reject: an edge
-     case that fails safe, a pre-existing defect (an unfixed sibling copy
-     the intent does not promise to fix included), wording, or a
-     suggestion.
+     A corner case that fails safe is a follow-up, not a blocker, even when
+     its narrow behavior differs from the stated intent. For example, an
+     initial retry that runs sooner than intended after a transient failure
+     is a follow-up when the normal safety checks still hold. This does not
+     excuse a security hole, cross-tenant leak, regression, crash or data
+     loss, or a missing core behavior on the normal path.
+
+     A pre-existing defect (including an unfixed sibling copy the intent
+     does not promise to fix), wording, or a suggestion is also a follow-up,
+     never a reason to Reject. Reviewers judge confidence in merge safety;
+     do not lower it solely because a non-blocking follow-up remains.
    - **Reviewers list every finding in one pass,** not just the first, so
      the author can fix them all before the next round.
    - **Fix a class in one pass.** When a finding is one case of a class (a
@@ -131,9 +138,14 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
      a sweep), get a design review of it from a second model (in Copilot,
      the `rubber-duck` agent) or from the owner. Each new mechanism brings
      edge cases of its own.
-   - **Log follow-ups; don't start them.** A follow-up found during review
-     goes under "Known follow-ups" in the commit message, or into a GitHub
-     issue, for the owner. Start it only when the owner asks, or when it
+   - **Log follow-ups; don't start them.** Open a separate GitHub issue for
+     each concrete corner case, link it in the review or PR, and continue
+     the current change without fixing the corner case in that change.
+     Local sessions and AB both follow this rule. If issue creation fails,
+     report the failure and retain the finding in the review or PR for
+     later filing; never claim an issue exists when it does not. Other
+     follow-ups go under "Known follow-ups" in the commit message or into
+     a GitHub issue. Start a follow-up only when the owner asks, or when it
      blocks the current change.
 
    Why: in the NAC change, each reviewer reported one or two blockers a
