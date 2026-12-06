@@ -72,6 +72,10 @@ example `<session folder>/files/review/<repo>`).
    > git repo at `<repo path>`; read any file there to check a claim before
    > rejecting on it. Reply with only the JSON object the prompt asks for.
 
+   Optional local/free preparatory passes may use these same prompts. They
+   follow step 6's progress rule, but never replace the frontier approvals
+   required before a push.
+
    Pick the model:
    - First the `review.ladder` model (cheap), as a filter. Fix its real
      findings (step 5) and re-run it until it approves, or until its Reject
@@ -179,15 +183,27 @@ example `<session folder>/files/review/<repo>`).
      data does not hit (check the live data; don't assume it) may wait:
      record it under "Known follow-ups" in the commit message and as a
      GitHub issue, then go to step 7.
-6. Stop rule (the same as AB's remediation; see `ab/docs/ab.md`). Score each
-   round as (panels that approved, lowest panel confidence) and keep the best.
-   Keep going while rounds beat the best, but stop, do not push (unless step
-   7's outage exception applies), and report the remaining findings to the
-   user when either:
-   - 2 rounds in a row did not beat the best, or
-   - 5 rounds have run.
-   A backtest of 766 AB-reviewed PRs found none that first fully approved
-   after pass 5; later passes swung back and forth.
+6. Stop stalled loops; limit paid/cloud rounds, not useful local work.
+   - **Local/free review and remediation:** no numeric round ceiling while
+     there is measurable progress: verified findings resolved, newly
+     passing relevant regression tests, or improved review results. Stop
+     and report when stuck, repeating findings without verified fixes, or
+     looping without progress. Another attempt, model switch or host switch
+     is not progress. All ordinary unavailable-model/tool-error stops apply.
+   - **Cloud-assisted rounds:** a paid/cloud reviewer or remediation call
+     makes the round cloud-assisted, even from a local terminal. Keep the
+     existing stop after 2 consecutive non-improving cloud rounds or 5
+     cloud rounds. Score cloud rounds as (panels approved, lowest panel
+     confidence); improvement means more approved panels, or the same count
+     with at least 0.03 higher lowest confidence than the best. Local-only
+     rounds neither consume nor reset these cloud counters.
+   - Every cloud call, including coordinator tokens, remains subject to the
+     daily spend gate. Local iteration is not permission to bypass it or
+     repeatedly retry a failing local model.
+   - When stopping, do not push (unless step 7's outage exception applies);
+     report the remaining findings. AB's automated cloud remediation limits
+     are unchanged. Both final frontier panels must still Approve at 0.90
+     or more: unlimited useful local preparation does not lower that bar.
 
    If the frontier reviewer still fails after a re-run, stop and report that the reviewers could not
    run (model, auth or tool error), not a finding.
