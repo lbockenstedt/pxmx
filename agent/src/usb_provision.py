@@ -3597,7 +3597,10 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
     # Repair legacy hints/type changes without rebooting or replacing guests.
     if ap_on and now - float(getattr(agent, "_last_usb_phy_audit", 0.0)) >= _HEALTH_CHECK_INTERVAL_S:
         agent._last_usb_phy_audit = now
-        await _reconcile_usb_phy_overrides(agent, state, present)
+        try:
+            await _reconcile_usb_phy_overrides(agent, state, present)
+        except Exception as e:  # noqa: BLE001 — audit must never sink the pass
+            logger.warning("USB PHY audit failed: %s", e)
 
     # 6. VMID-gap audit (every VMID_AUDIT_INTERVAL_S; bypasses delete cooldown).
     #    Compaction: shed the highest VMID above the lowest gap so the next pass
@@ -4576,8 +4579,8 @@ async def finish_clone(agent, vmid: int, name: str,
     ``state`` is the caller's in-memory usb_state, which the caller saves (a
     separate load+save here would be overwritten by that later save). Pass None
     when there is no such caller (reclone) and the queues are saved here.
-    ``bus`` is None for a T1/T3 (PCI) VM. Returns True if the guest came back
-    from the reboot."""
+    ``bus`` is None for a T1/T3 (PCI) VM. Returns True only if the guest came
+    back from the reboot and any required USB PHY hint was acknowledged."""
     # Only needed here.
     from . import pve_cmds
     protected = _protected_vmids(agent)
