@@ -42,6 +42,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -367,11 +368,14 @@ def clear_bad_versions_older_than(threshold: str,
                                   state_dir: Optional[str] = None) -> int:
     """Drop bad-version entries older than ``threshold`` — called when a newer
     remote version appears, so stale "don't pull 1.0.9" entries clear once the
-    hub is moving forward to 1.0.10. Returns the number removed."""
-    # Keep only bad versions at or above the threshold.
+    hub is moving forward to 1.0.10. Commit IDs are not version-ordered.
+    Returns the number removed."""
+    # Keep commit IDs and versions at or above the threshold.
     thresh = _ver_tuple(threshold)
     versions = read_bad_versions(state_dir)
-    keep = {v for v in versions if _ver_tuple(v) >= thresh}
+    keep = {v for v in versions
+            if (isinstance(v, str) and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', v))
+            or _ver_tuple(v) >= thresh}
     # Save and log only if something was removed.
     removed = len(versions) - len(keep)
     if removed:
