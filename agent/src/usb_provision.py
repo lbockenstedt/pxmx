@@ -2182,17 +2182,18 @@ async def hostname_audit_and_restamp(agent) -> int:
 # is needed.
 
 
-async def _vm_usb_bus(vid: int) -> Optional[str]:
+async def _vm_usb_bus(vid: int, *, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """The host USB BUS PATH a qemu VM passes through (``usbN: host=<bus>`` →
     ``<bus>``), or None. Only the bus-path form (e.g. ``5-1.4``) counts — a
     ``host=<vid>:<pid>`` vidpid passthrough isn't our bus-tracked model."""
     # Only needed here.
     from . import pve_cmds
     # Read the VM config.
-    try:
-        cfg = await pve_cmds.qm_config(vid)
-    except Exception:  # noqa: BLE001
-        return None
+    if cfg is None:
+        try:
+            cfg = await pve_cmds.qm_config(vid)
+        except Exception:  # noqa: BLE001
+            return None
     # Return the bus from the first usbN host=<bus> entry.
     for k, v in (cfg or {}).items():
         if str(k).startswith("usb") and "host=" in str(v):
@@ -3593,6 +3594,14 @@ async def run_provision_loop(agent) -> Dict[str, Any]:
         except Exception as e:  # noqa: BLE001 — audit must never sink the pass
             logger.warning("hostname audit failed: %s", e)
 
+    # Repair legacy hints/type changes without rebooting or replacing guests.
+    if ap_on and now - float(getattr(agent, "_last_usb_phy_audit", 0.0)) >= _HEALTH_CHECK_INTERVAL_S:
+        agent._last_usb_phy_audit = now
+        try:
+            await _reconcile_usb_phy_overrides(agent, state, present)
+        except Exception as e:  # noqa: BLE001 — audit must never sink the pass
+            logger.warning("USB PHY audit failed: %s", e)
+
     # 6. VMID-gap audit (every VMID_AUDIT_INTERVAL_S; bypasses delete cooldown).
     #    Compaction: shed the highest VMID above the lowest gap so the next pass
     #    refills the hole — but ONLY when every present dongle is already assigned
@@ -4444,6 +4453,109 @@ async def _clone_and_provision(agent, vmid: int, bus: str,
                        dtype=info.get("type", "wireless"))
 
 
+def _usb_sim_phy(dtype: str) -> Optional[str]:
+    """Translate certified USB media tags to the client's transport enum."""
+    return {"wired": "ethernet", "ethernet": "ethernet",
+            "wireless": "wireless"}.get(str(dtype).strip().lower())
+
+
+async def _write_usb_phy_override(agent, vmid: int, dtype: str, *,
+                                  cfg: Optional[Dict[str, Any]] = None,
+                                  bus: Optional[str] = None) -> bool:
+    """Write only a whitelisted PHY, acknowledging the guest exit status.
+
+    Device metadata never becomes executable shell input. Compare before writing
+    so periodic repair leaves an unchanged guest untouched. The file is data,
+    not a sourced configuration script, on both client platforms.
+    """
+    from . import pve_cmds
+    # Validate the media tag and refuse protected or unavailable guests.
+    phy = _usb_sim_phy(dtype)
+    if phy is None:
+        logger.warning("USB PHY: VM %s has unsupported network media type %r; "
+                       "leaving its guest configuration unchanged", vmid, dtype)
+        return False
+    if cfg is None:
+        try:
+            cfg = await pve_cmds.qm_config(vmid)
+        except (pve_cmds.PveError, OSError) as exc:
+            logger.warning("USB PHY: cannot read VM %s configuration: %s", vmid, exc)
+            return False
+    if (not cfg or str(cfg.get("template", "0")) == "1"
+            or vmid in _protected_vmids(agent)):
+        logger.warning("USB PHY: refusing unavailable/protected/template VM %s", vmid)
+        return False
+    # USB writes must still own the VM's current configured bus.
+    # Ownership means the VM's configured bus plus no USB/IP export intent.
+    # A temporarily unplugged dongle may retain its data-only hint for reconnect;
+    # this write never attaches a device or changes a host/guest assignment.
+    if bus is not None:
+        if await _vm_usb_bus(vmid, cfg=cfg) != bus:
+            logger.warning("USB PHY: VM %s no longer owns bus %s", vmid, bus)
+            return False
+        try:
+            await _require_local_usb(bus, agent)
+        except RuntimeError as exc:
+            logger.warning("USB PHY: not updating VM %s: %s", vmid, exc)
+            return False
+    # Build platform-specific, atomic writes from the whitelisted enum only.
+    windows = str(cfg.get("ostype", "")).startswith("win")
+    if windows:
+        script = (
+            "$ErrorActionPreference='Stop'; "
+            "$p='C:\\Scripts\\usb-phy-override.conf'; "
+            f"$v='sim_phy={phy}'; "
+            "if (!(Test-Path -LiteralPath $p) -or "
+            "([IO.File]::ReadAllText($p) -cne ($v+\"`n\"))) { "
+            "$t=$p+'.tmp'; [IO.File]::WriteAllText($t,$v+\"`n\","
+            "(New-Object Text.UTF8Encoding($false))); "
+            "Move-Item -LiteralPath $t -Destination $p -Force }; exit 0"
+        )
+    else:
+        script = (
+            "p=/usr/local/scripts/usb-phy-override.conf; "
+            f"v='sim_phy={phy}'; "
+            'cmp -s "$p" <(printf "%s\\n" "$v") || { '
+            'umask 022; t="$p.tmp.$$"; '
+            'printf "%s\\n" "$v" > "$t" && chmod 0644 "$t" && mv -f "$t" "$p"; }'
+        )
+    # Only the acknowledged guest exit status confirms the file was applied.
+    kwargs = {"powershell": True} if windows else {}
+    try:
+        ok = await pve_cmds.qm_guest_exec_shell(
+            vmid, script, exec_timeout=60, outer_timeout=90,
+            protected=_protected_vmids(agent), **kwargs)
+    except (pve_cmds.PveError, OSError) as exc:
+        logger.warning("USB PHY: guest write failed on VM %s: %s", vmid, exc)
+        return False
+    if ok is not True:
+        logger.warning("USB PHY: VM %s did not confirm sim_phy=%s (result=%r)",
+                       vmid, phy, ok)
+    return ok is True
+
+
+async def _reconcile_usb_phy_overrides(agent, state: Dict[str, Any],
+                                       present: Dict[str, Any]) -> None:
+    """Repair assigned guests at the existing health floor with bounded QGA work."""
+    types = _certified_types(agent)
+    sem = asyncio.Semaphore(2)
+
+    async def repair(bus: str, vmid: int, dtype: str) -> None:
+        """Check current ownership immediately before an acknowledged hint write."""
+        async with sem:
+            await _write_usb_phy_override(agent, vmid, dtype, bus=bus)
+
+    jobs = []
+    for bus, vmid in sorted(state.get("bus_to_vmid", {}).items()):
+        info = present.get(bus)
+        if not info or state.get("vmid_to_bus", {}).get(str(vmid)) != bus:
+            continue
+        dtype = types.get(str(info.get("vidpid", "")).lower())
+        if _usb_sim_phy(dtype or "") is not None:
+            jobs.append(repair(bus, int(vmid), dtype))
+    await asyncio.gather(*jobs)
+
+
 async def finish_clone(agent, vmid: int, name: str,
                        state: Optional[Dict[str, Any]], *,
                        bus: Optional[str] = None, image_num: int = 1,
@@ -4467,8 +4579,8 @@ async def finish_clone(agent, vmid: int, name: str,
     ``state`` is the caller's in-memory usb_state, which the caller saves (a
     separate load+save here would be overwritten by that later save). Pass None
     when there is no such caller (reclone) and the queues are saved here.
-    ``bus`` is None for a T1/T3 (PCI) VM. Returns True if the guest came back
-    from the reboot."""
+    ``bus`` is None for a T1/T3 (PCI) VM. Returns True only if the guest came
+    back from the reboot and any required USB PHY hint was acknowledged."""
     # Only needed here.
     from . import pve_cmds
     protected = _protected_vmids(agent)
@@ -4507,11 +4619,13 @@ async def finish_clone(agent, vmid: int, name: str,
             break
         await asyncio.sleep(5)
     # USB dongle: tell the guest its type.
+    phy_ok = not dtype
     if dtype:
-        # Tell the guest's startup.sh which phy type its USB dongle is.
-        await pve_cmds.qm_guest_exec_shell(
-            vmid, f"echo 'sim_phy={dtype}' > /usr/local/scripts/usb-phy-override.conf",
-            exec_timeout=60, outer_timeout=90, protected=protected)
+        for _ in range(3):
+            if await _write_usb_phy_override(agent, vmid, dtype, bus=bus):
+                phy_ok = True
+                break
+            await asyncio.sleep(5)
     # It's no longer an orphan.
     remove_orphan_vm(vmid)
 
@@ -4550,7 +4664,7 @@ async def finish_clone(agent, vmid: int, name: str,
                            f"(will retry on next boot): {e}")
         _keepalive()
     # Not back: queue it for retries.
-    else:
+    if not came_back or not phy_ok:
         now_ts = time.time()
         st = load_usb_state() if state is None else state
         st.setdefault("post_prov_retry", {})[str(vmid)] = {
@@ -4558,9 +4672,10 @@ async def finish_clone(agent, vmid: int, name: str,
             "image_num": image_num, "device_type": dtype}
         if state is None:
             save_usb_state(st)
-        logger.warning(f"provision loop: VM {vmid} did not come back after reboot "
-                       "— queued for post-prov retry (10-min interval, reclone after 1h)")
-    return came_back
+        logger.warning("provision loop: VM %s needs post-prov retry "
+                       "(guest_back=%s, USB_PHY_confirmed=%s)",
+                       vmid, came_back, phy_ok)
+    return came_back and phy_ok
 
 
 async def _run_post_prov_retry_queue(agent, state: Dict[str, Any]) -> bool:
@@ -4605,6 +4720,14 @@ async def _run_post_prov_retry_queue(agent, state: Dict[str, Any]) -> bool:
         responded = await pve_cmds.qm_agent_ping(vmid, protected=protected, timeout=10)
         # Responded: run update.sh and drop the entry.
         if responded:
+            dtype = entry.get("device_type")
+            if dtype and not await _write_usb_phy_override(
+                    agent, vmid, dtype, cfg=cfg, bus=bus):
+                # A healthy VM with a failed write must never enter the
+                # unresponsive-guest destruction branch.
+                entry["last_ts"] = now
+                mutated = True
+                continue
             logger.info(f"post-prov retry: VM {vmid} guest agent responded after "
                        f"{int(elapsed)}s — running update.sh")
             try:

@@ -20,8 +20,9 @@ def _stub_vhci_capacity(monkeypatch):
     (0, False, False), (10, False, False), (11, False, False),
     (10, True, False), (0, False, True),
 ])
+@pytest.mark.parametrize("phy_audit_result", ["ok", "error", "cancelled"])
 def test_local_provision_loop_clones_only_nonexported_dongles(
-        monkeypatch, exported_count, failed_teardown, intent):
+        monkeypatch, caplog, exported_count, failed_teardown, intent, phy_audit_result):
     """Eleven physical dongles with ten exports produce exactly one local VM."""
     import asyncio
     from types import SimpleNamespace
@@ -69,6 +70,13 @@ def test_local_provision_loop_clones_only_nonexported_dongles(
                  "_run_post_prov_reboot_queue", "dongle_health_check_and_recover",
                  "hostname_audit_and_restamp", "_vmid_gap_audit", "_provision_pci_tier"):
         monkeypatch.setattr(up, name, AsyncMock(return_value=0))
+    # The periodic PHY audit must not sink the pass: its outcome is parametrized.
+    phy_audit = AsyncMock(return_value=0)
+    if phy_audit_result == "error":
+        phy_audit.side_effect = RuntimeError("test PHY audit failure")
+    elif phy_audit_result == "cancelled":
+        phy_audit.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(up, "_reconcile_usb_phy_overrides", phy_audit)
     monkeypatch.setattr(up, "_run_delete_gate", AsyncMock(return_value=None))
     monkeypatch.setattr(up, "_resolve_template_vmid", AsyncMock(return_value=100))
     monkeypatch.setattr(up, "scan_dmesg_usb_errors", AsyncMock(return_value={}))
@@ -83,6 +91,12 @@ def test_local_provision_loop_clones_only_nonexported_dongles(
     clone = AsyncMock()
     monkeypatch.setattr(up, "_clone_and_provision", clone)
 
+    if phy_audit_result == "cancelled":
+        # Cancellation is not an audit failure: it must propagate, not be swallowed.
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(up.run_provision_loop(agent))
+        phy_audit.assert_awaited_once()
+        return
     result = asyncio.run(up.run_provision_loop(agent))
 
     eligible = set() if intent else set(buses) - exported
@@ -91,6 +105,12 @@ def test_local_provision_loop_clones_only_nonexported_dongles(
     assert up.reconcile_vm_configs.await_args.kwargs["excluded_buses"] == (
         set(buses) if intent else exported)
     up._run_delete_gate.assert_awaited_once()
+    # The audit runs once per pass and stamps its throttle, even when it fails.
+    phy_audit.assert_awaited_once()
+    up._vmid_gap_audit.assert_awaited_once()
+    assert agent._last_usb_phy_audit > 0
+    if phy_audit_result == "error":
+        assert "USB PHY audit failed: test PHY audit failure" in caplog.text
     if failed_teardown:
         assert state["vmid_to_bus"]["90001"] == "1-1"
         assert agent._remote_usb_teardown_failures == {"90001": "disk busy"}
