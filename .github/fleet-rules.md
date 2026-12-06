@@ -157,6 +157,11 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
     - Use local or free models (the `local-*` agents, `ollama/*` and
       `llamacpp/*` models) for every task they can do, even when they are
       slower.
+    - Local/free review and remediation have no fixed round ceiling while
+      making measurable progress; stop when stuck or looping. Paid/cloud
+      round limits apply only to cloud-assisted rounds. Local-only rounds
+      neither consume nor reset cloud counters; all cloud tokens still
+      count toward the spend gate. Final push approval requirements remain.
     - Before using a cloud model or starting a cloud sub-agent, check
       today's spend (`python3 .github/hooks/ai_budget.py status`) and
       confirm that no local option fits.
