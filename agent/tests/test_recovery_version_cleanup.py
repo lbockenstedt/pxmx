@@ -21,6 +21,7 @@ _spec.loader.exec_module(_pxmx_ur)
 clear_bad_versions_older_than = _pxmx_ur.clear_bad_versions_older_than
 read_bad_versions = _pxmx_ur.read_bad_versions
 _write_bad_versions = _pxmx_ur._write_bad_versions
+restore_snapshot = _pxmx_ur.restore_snapshot
 
 
 @pytest.fixture
@@ -67,3 +68,58 @@ def test_sha_marker_preserved_after_cleanup(state_dir: str) -> None:
     remaining = read_bad_versions(state_dir)
     assert "a" * 40 in remaining
     assert 42 not in remaining
+
+
+# ── restore_snapshot tests ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def snap_trees(tmp_path):
+    """Create a backup_dir with two tree subdirs (src, WebUI)."""
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    (backup / "src").mkdir()
+    (backup / "src" / "a.py").write_text("# src\n")
+    (backup / "WebUI").mkdir()
+    (backup / "WebUI" / "app.js").write_text("// WebUI\n")
+    return backup, tmp_path / "target"
+
+
+def test_required_tree_failure_returns_false(snap_trees, monkeypatch, caplog, capsys) -> None:
+    """First required tree copy fails → ok=False, optional still attempted."""
+    backup_dir, hub_root = snap_trees
+    real_copytree = shutil.copytree
+
+    def copytree(src, dst, **kwargs):
+        if pathlib.Path(src) == backup_dir / "src":
+            raise OSError("required copy failed")
+        return real_copytree(src, dst, **kwargs)
+
+    monkeypatch.setattr(_pxmx_ur.shutil, "copytree", copytree)
+    assert restore_snapshot(str(backup_dir), str(hub_root), tree_list=["src", "WebUI"]) is False
+    assert (hub_root / "WebUI" / "app.js").read_text() == "// WebUI\n"
+    assert "required snapshot tree could not be restored" in caplog.text
+    assert "snapshot restored from" not in caplog.text
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(backup_dir=str(backup_dir), hub_root=str(hub_root),
+                           tree=["src", "WebUI"], chown_user=None)
+    assert _pxmx_ur._cli_rollback(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    assert "restore failed" in result["reason"]
+
+
+def test_required_tree_success_returns_true(snap_trees, monkeypatch) -> None:
+    """Required tree copies successfully → ok=True even if optional fails."""
+    backup_dir, hub_root = snap_trees
+    real_copytree = shutil.copytree
+
+    def copytree(src, dst, **kwargs):
+        if pathlib.Path(src) == backup_dir / "WebUI":
+            raise OSError("optional copy failed")
+        return real_copytree(src, dst, **kwargs)
+
+    monkeypatch.setattr(_pxmx_ur.shutil, "copytree", copytree)
+    assert restore_snapshot(str(backup_dir), str(hub_root), tree_list=["src", "WebUI"]) is True
+    assert (hub_root / "src" / "a.py").read_text() == "# src\n"

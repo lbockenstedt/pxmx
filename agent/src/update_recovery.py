@@ -470,7 +470,7 @@ def restore_snapshot(backup_dir: str, hub_root: str,
         return False
     # Restore each tree that has a backup.
     ok = False
-    for tree, name in zip(trees, names):
+    for idx, (tree, name) in enumerate(zip(trees, names)):
         src_backup = os.path.join(backup_dir, name)
         if not os.path.isdir(src_backup):
             continue
@@ -481,14 +481,18 @@ def restore_snapshot(backup_dir: str, hub_root: str,
         # Copy the backup back; a failure is logged and the next tree is still tried.
         try:
             shutil.copytree(src_backup, dst, dirs_exist_ok=True)
-            ok = True
+            if idx == 0:
+                ok = True
         except Exception as e:  # best-effort per tree
             logger.warning("restore %s failed: %s", tree, e)
         # Fix ownership when requested.
         if chown_user:
             _chown_tree(dst, chown_user)
-    # Log and report whether anything restored.
-    logger.info("snapshot restored from %s", backup_dir)
+    # Log and report whether the required tree restored.
+    if ok:
+        logger.info("snapshot restored from %s", backup_dir)
+    else:
+        logger.error("required snapshot tree could not be restored from %s", backup_dir)
     return ok
 
 
@@ -563,7 +567,7 @@ def _cli_rollback(args) -> int:
                           chown_user=args.chown_user)
     # Print the result as one line of JSON.
     payload = {"ok": ok, "backup_dir": bdir,
-               "reason": "" if ok else "no snapshot; new version failed to boot"}
+               "reason": "" if ok else "snapshot missing or restore failed; new version failed to boot"}
     json.dump(payload, sys.stdout)
     print("")
     return 0
