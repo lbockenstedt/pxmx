@@ -337,11 +337,11 @@ def test_pci_settle_reboot_entry_fires(monkeypatch):
     assert state["post_prov_reboot"] == {}
 
 
-@pytest.mark.parametrize("case", ["moved", "exported", "absent"])
+@pytest.mark.parametrize("case", ["moved", "exported", "unassigned"])
 def test_finish_clone_skips_hint_when_bus_not_owned(monkeypatch, case):
     """finish_clone checks the VM's live usb0 bus and the local-USB guard before
     any hint write; a stale or exported bus never reaches the guest."""
-    pve = _Pve(usb_bus={"moved": "3-9", "exported": "3-1.2", "absent": None}[case])
+    pve = _Pve(usb_bus={"moved": "3-9", "exported": "3-1.2", "unassigned": None}[case])
     if case == "exported":
         _EXPORTED.add("3-1.2")
     state, ok = _run(monkeypatch, pve, bus="3-1.2", dtype="wired")

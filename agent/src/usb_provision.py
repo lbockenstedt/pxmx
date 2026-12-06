@@ -4482,7 +4482,10 @@ async def _write_usb_phy_override(agent, vmid: int, dtype: str, *,
             or vmid in _protected_vmids(agent)):
         logger.warning("USB PHY: refusing unavailable/protected/template VM %s", vmid)
         return False
-    # Periodic repairs must still own the current, locally available USB bus.
+    # USB writes must still own the VM's current configured bus.
+    # Ownership means the VM's configured bus plus no USB/IP export intent.
+    # A temporarily unplugged dongle may retain its data-only hint for reconnect;
+    # this write never attaches a device or changes a host/guest assignment.
     if bus is not None:
         if await _vm_usb_bus(vmid, cfg=cfg) != bus:
             logger.warning("USB PHY: VM %s no longer owns bus %s", vmid, bus)
