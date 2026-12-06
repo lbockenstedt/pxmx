@@ -7,7 +7,7 @@
 ## The main session coordinates; cheap agents code
 
 Models and effort come from the fleet policy, `lm/.github/model-policy.json`.
-AB is to read the same file, so CLI sessions and AB climb one ladder. The
+CLI sessions use local resources first, then share AB's cloud ladder. The
 cloud coding agents in `.github/agents` pin the policy's models (a test
 checks they match); the optional installer only copies the coordinator model
 and effort into `settings.json`.
@@ -18,10 +18,38 @@ scoping (the exact files, change and test command), reviewing every diff,
 running the tests and smoke, commits and pushes, live production actions,
 and answers the user is waiting on. It does not write the code itself.
 
-Coding goes to a background agent, on the policy's `coding.ladder`, cheapest
-rung first:
+### Local resources first; cloud ladder is a fallback
 
-1. `cloud-coder`: the default for any scoped coding task.
+For local CLI sessions, fleet rule 1.10 takes precedence: use suitable local
+or free resources before paid cloud, even when they take longer.
+
+- `local-coder`: fully scoped mechanical edits and focused tests.
+- `local-docs`: prose and comments from supplied, verified facts.
+- `local-scout`: substantial bounded read-only searches.
+- `local-summarizer`: long logs/JSON and commit/PR intent drafts.
+
+Use the configured agents, proxy and private model pool across available
+hosts, not only localhost. Do not hard-code host addresses or model IDs.
+Keep local inputs small and precise; the number of named files alone is
+not a reason to bypass local after the change is fully scoped.
+
+Do not offload dense new parsing specifications, security, auth, tenant or
+credential work, design/cross-service diagnosis, live operations or final
+reviews to local models. The coordinator keeps its duties above and the
+5-line exception below.
+
+Try a suitable local model once. If local work is unsuitable, unavailable
+through the configured pool, or the attempt is unusable, state the specific
+reason and check the spend gate before cloud dispatch. Do not loop on a
+failed local attempt or start services/install models to make it work.
+Run local work in the background alongside independent work, review every
+diff and record every result. AB's cloud routing and review thresholds do
+not change.
+
+When cloud coding is needed, use the policy's `coding.ladder`, cheapest
+cloud rung first:
+
+1. `cloud-coder`: the first cloud fallback, not the default over local.
 2. `cloud-coder-plus`: when rung 1 still fails the tests, or the change needs
    judgement across a few files in one repo.
 3. The coordinator itself: when rung 2 still fails, or for design, security,
@@ -30,14 +58,15 @@ rung first:
 Rules:
 - Climb one rung only when the tests still fail. Pass up the failing tests
   and the spec, not the failed attempt or its reasoning.
-- Review findings are fixed on the same ladder: a real defect a reviewer
-  finds (in a `Reject` or an `Approve`) goes to `cloud-coder` with the
+- Review findings use the same local-first gate: scope a real defect a
+  reviewer finds (in a `Reject` or an `Approve`) and use `local-coder` when
+  suitable. Otherwise it goes to `cloud-coder` with the
   critique (`cloud-coder-plus` when it wrote the
   change), not to the coordinator, unless the fix is 5 lines or fewer or is in the
   code rung 3 keeps (design, security, auth, tenant, credentials). Climb
   one rung when the next review raises the same finding again, and record each
-  fix round as `--task fix` (see the `review` skill, step 5). AB does the
-  same in `fix_one_pr` and keeps its own per-model record (`fix_outcomes`).
+  fix round as `--task fix` (see the `review` skill, step 5). AB keeps its
+  cloud ladder in `fix_one_pr` and its own per-model record (`fix_outcomes`).
 - Launch coding agents in **background** mode and keep coordinating
   meanwhile. Give each one absolute paths, the exact change and the test
   command; review its diff before building on it.
