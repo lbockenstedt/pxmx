@@ -5,9 +5,13 @@ post-prov retry entry when the guest doesn't come back."""
 import asyncio
 import importlib.util
 import os
+import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
+
+import pytest
 
 os.environ.setdefault("LM_DEP_GUARD_DISABLE", "1")
 
@@ -76,7 +80,7 @@ class _Agent:
     config = {"client_simulation": {}}
 
 
-def _run(monkeypatch, pve, **kw):
+def _run(monkeypatch, pve, *, flow=None, **kw):
     async def _sleep(_s):
         return None
     monkeypatch.setitem(sys.modules, "pxmx_agent_src_fc.pve_cmds", pve)
@@ -86,6 +90,7 @@ def _run(monkeypatch, pve, **kw):
     monkeypatch.setattr(_prov, "_hostname_stamp_script", lambda n: f"stamp {n}")
     state = {}
     came_back = asyncio.new_event_loop().run_until_complete(
+        flow(_Agent(), state) if flow else
         _prov.finish_clone(_Agent(), 90003, "kmcintyre", state, **kw))
     return state, came_back
 
@@ -102,12 +107,188 @@ def test_pci_clone_gets_the_full_usb_style_finish(monkeypatch):
     assert "post_prov_retry" not in state
 
 
-def test_usb_clone_writes_sim_phy(monkeypatch):
+@pytest.mark.parametrize("dtype,phy", [
+    ("wired", "ethernet"), ("wireless", "wireless"), ("ethernet", "ethernet"),
+])
+def test_usb_clone_writes_sim_phy(monkeypatch, dtype, phy):
+    """Every certified network tag reaches the guest in the client enum."""
     pve = _Pve()
-    state, _ = _run(monkeypatch, pve, bus="3-1.2", image_num=2, dtype="wired")
-    assert "echo 'sim_phy=wired' > /usr/local/scripts/usb-phy-override.conf" in pve.shell
+    state, ok = _run(monkeypatch, pve, bus="3-1.2", image_num=2, dtype=dtype)
+    assert ok
+    assert any(f"v='sim_phy={phy}'" in s for s in pve.shell)
     assert state["post_prov_reboot"]["90003"]["bus"] == "3-1.2"
     assert state["post_prov_reboot"]["90003"]["image_num"] == 2
+
+
+@pytest.mark.parametrize("result", [False, None])
+def test_failed_phy_acknowledgement_is_retried_and_not_reported_complete(monkeypatch, result):
+    """Guest-agent success alone is not proof the USB flag was written."""
+    pve = _Pve()
+
+    async def write(vmid, script, **kw):
+        """Only the transport hint fails; hostname and guest reboot are healthy."""
+        pve.shell.append(script)
+        return result if "sim_phy=" in script else True
+
+    pve.qm_guest_exec_shell = write
+    state, ok = _run(monkeypatch, pve, bus="3-1.2", dtype="wired")
+    assert not ok
+    assert len([s for s in pve.shell if "sim_phy=" in s]) == 3
+    assert state["post_prov_retry"]["90003"]["device_type"] == "wired"
+
+
+def test_unsupported_usb_type_is_never_interpolated(monkeypatch):
+    """A device-table value cannot inject a guest shell command."""
+    pve = _Pve()
+    _, ok = _run(monkeypatch, pve, dtype="wired'; touch /tmp/injected; #")
+    assert not ok
+    assert not any("injected" in s or "sim_phy=" in s for s in pve.shell)
+
+
+@pytest.mark.parametrize("dtype,phy", [("wired", "ethernet"), ("wireless", "wireless")])
+def test_usb_table_scan_assignment_clone_and_guest_flag(monkeypatch, tmp_path, dtype, phy):
+    """Run the real USB-table→scan→assign→finish flow with fake PVE hardware."""
+    pve = _Pve()
+    payload = {"vidpids": [{"vidpid": "abcd:0123", "type": dtype, "label": "test adapter"}]}
+    assignments = []
+    actions = []
+    monkeypatch.setattr(_prov, "set_assignment", lambda *args: assignments.append(args))
+    monkeypatch.setattr(_prov, "_vm_name", lambda _vmid: "test-client")
+    listdir, isdir = os.listdir, os.path.isdir
+    monkeypatch.setattr(os, "listdir", lambda p: ["3-1.2"] if p == "/sys/bus/usb/devices" else listdir(p))
+    monkeypatch.setattr(os.path, "isdir", lambda p: True if str(p) == "/sys/bus/usb/devices/3-1.2" else isdir(p))
+    monkeypatch.setattr(_prov, "_read_sysfs", lambda p: {
+        "idVendor": "abcd", "idProduct": "0123", "product": "test adapter",
+    }.get(os.path.basename(p), ""))
+
+    async def local_usb(bus, agent):
+        """Only fake local USB exists in this test."""
+        assert bus == "3-1.2"
+
+    async def action(*args, **kw):
+        """Record clone/set/start calls instead of touching a hypervisor."""
+        actions.append(args)
+
+    async def flow(agent, state):
+        """Carry the real classified discovery result through normal provisioning."""
+        agent.config = {"client_simulation": {"usb_config": payload}}
+        found = _prov.scan_present_dongles(
+            _prov._dongle_vidpids(agent), _prov._certified_types(agent))
+        assert found["3-1.2"]["type"] == dtype
+        await _prov._clone_and_provision(
+            agent, 90003, "3-1.2", found["3-1.2"], 90000, 2, state)
+        return True
+
+    monkeypatch.setattr(_prov, "_require_local_usb", local_usb)
+    pve.qm_clone = pve.qm_set = pve.qm_start = action
+    state, _ = _run(monkeypatch, pve, flow=flow)
+    assert assignments == [(90003, "3-1.2", 2)]
+    assert (90003, "-usb0", "host=3-1.2") in actions
+    assert state["post_prov_reboot"]["90003"]["bus"] == "3-1.2"
+    script = next(s for s in pve.shell if "sim_phy=" in s)
+    hint = tmp_path / "usb-phy-override.conf"
+    script = script.replace("/usr/local/scripts/usb-phy-override.conf", str(hint))
+    subprocess.run(["bash", "-c", script], check=True)
+    assert hint.read_text() == f"sim_phy={phy}\n"
+    unchanged = hint.stat().st_mtime_ns
+    subprocess.run(["bash", "-c", script], check=True)
+    assert hint.stat().st_mtime_ns == unchanged, "identical reconciliation must not rewrite"
+    hint.write_text(f"sim_phy={phy}\n\n")
+    subprocess.run(["bash", "-c", script], check=True)
+    assert hint.read_text() == f"sim_phy={phy}\n", "repair must remove invalid extra lines"
+
+
+@pytest.mark.parametrize("ack", [True, False, None])
+def test_retry_reapplies_the_flag_and_keeps_healthy_failures(monkeypatch, ack):
+    """A responsive VM is not destroyed after a failed or unknown hint write."""
+    pve = _Pve()
+    writes = []
+    monkeypatch.setitem(sys.modules, "pxmx_agent_src_fc.cs_sim", types.SimpleNamespace())
+
+    async def shell(vmid, script, **kw):
+        """Acknowledge the hint independently of update.sh."""
+        writes.append(script)
+        return ack if "sim_phy=" in script else True
+
+    pve.qm_guest_exec_shell = shell
+    monkeypatch.setitem(sys.modules, "pxmx_agent_src_fc.pve_cmds", pve)
+    state = {"vmid_to_bus": {"90003": "3-1.2"}, "post_prov_retry": {
+        "90003": {"bus": "3-1.2", "start_ts": 0, "last_ts": 0, "device_type": "wired"}}}
+    assert asyncio.run(_prov._run_post_prov_retry_queue(_Agent(), state))
+    assert "sim_phy=ethernet" in writes[0]
+    assert bool(state["post_prov_retry"]) is (ack is not True)
+    assert any("update.sh" in s for s in writes) is (ack is True)
+    assert pve.exec == []
+
+
+@pytest.mark.parametrize("skip", ["", "exported", "template", "protected", "moved", "absent"])
+def test_existing_assignment_repairs_media_without_reclone(monkeypatch, skip):
+    """The periodic repair verifies ownership and never reboots or replaces a VM."""
+    pve = _Pve()
+    agent = _Agent()
+    agent.config = {"client_simulation": {"usb_config": {"vidpids": [
+        {"vidpid": "abcd:0123", "type": "wired"}]}}}
+    checks = []
+
+    async def config(vmid):
+        """Return a live assignment, or a separately protected template/stale bus."""
+        return {"usb0": "host=3-9" if skip == "moved" else "host=3-1.2",
+                "template": "1" if skip == "template" else "0"}
+
+    async def local_usb(bus, _agent):
+        """Model an export beginning after discovery but before the guest write."""
+        checks.append(bus)
+        if skip == "exported":
+            raise RuntimeError("exported")
+
+    pve.qm_config = config
+    monkeypatch.setitem(sys.modules, "pxmx_agent_src_fc.pve_cmds", pve)
+    monkeypatch.setattr(_prov, "_require_local_usb", local_usb)
+    monkeypatch.setattr(_prov, "_protected_vmids",
+                        lambda _a: {90003} if skip == "protected" else set())
+    state = {"bus_to_vmid": {"3-1.2": 90003}, "vmid_to_bus": {"90003": "3-1.2"}}
+    present = {} if skip == "absent" else {"3-1.2": {"vidpid": "abcd:0123"}}
+    asyncio.run(_prov._reconcile_usb_phy_overrides(agent, state, present))
+    assert len(pve.shell) == (0 if skip else 1)
+    assert pve.exec == []
+    if not skip:
+        assert checks == ["3-1.2"]
+        assert "sim_phy=ethernet" in pve.shell[0]
+        agent.config["client_simulation"]["usb_config"]["vidpids"][0]["type"] = "wireless"
+        asyncio.run(_prov._reconcile_usb_phy_overrides(agent, state, present))
+        assert "sim_phy=wireless" in pve.shell[-1], "re-read the current USB table, not a stale scan type"
+
+
+@pytest.mark.parametrize("dtype,expected", [("wired", "ethernet"), ("wireless", "wireless")])
+def test_windows_guest_writer_round_trip_and_no_churn(monkeypatch, tmp_path, dtype, expected):
+    """Execute the actual Windows guest script and verify its persisted flag."""
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell is required to execute the Windows guest script")
+    pve = _Pve()
+    captured = []
+
+    async def write(vmid, script, **kwargs):
+        """Capture exactly the script/OS passed to the acknowledged QGA helper."""
+        assert kwargs["powershell"] is True
+        captured.append(script)
+        return True
+
+    pve.qm_guest_exec_shell = write
+    monkeypatch.setitem(sys.modules, "pxmx_agent_src_fc.pve_cmds", pve)
+    assert asyncio.run(_prov._write_usb_phy_override(
+        _Agent(), 90003, dtype, cfg={"ostype": "win11"}))
+    hint = tmp_path / "usb-phy-override.conf"
+    script = captured[0].replace(r"C:\Scripts\usb-phy-override.conf", str(hint))
+    command = [pwsh, "-NoProfile", "-NonInteractive", "-Command", script]
+    subprocess.run(command, check=True, capture_output=True, timeout=30)
+    assert hint.read_text() == f"sim_phy={expected}\n"
+    stamp = hint.stat().st_mtime_ns
+    subprocess.run(command, check=True, capture_output=True, timeout=30)
+    assert hint.stat().st_mtime_ns == stamp
+    hint.write_text(f"sim_phy={expected}\n\n")
+    subprocess.run(command, check=True, capture_output=True, timeout=30)
+    assert hint.read_text() == f"sim_phy={expected}\n", "repair must remove invalid extra lines"
 
 
 def test_guest_not_back_is_queued_for_post_prov_retry(monkeypatch):

@@ -1736,8 +1736,9 @@ async def qm_guest_exec_shell_out(vmid: Any, script: str, *,
 async def qm_guest_exec_shell(vmid: Any, script: str, *,
                               exec_timeout: int = 60,
                               outer_timeout: int = 90,
+                              powershell: bool = False,
                               protected: Optional[Set[int]] = None) -> Optional[bool]:
-    """Run a ``bash -c <script>`` inside the guest with an explicit PVE
+    """Run bash (or Windows PowerShell when requested) with an explicit PVE
     ``--timeout`` (synchronous — PVE waits for completion before returning).
 
     Returns True/False for the GUEST script's exit status, or None when the
@@ -1762,9 +1763,10 @@ async def qm_guest_exec_shell(vmid: Any, script: str, *,
     # Refuse non-sim VMs.
     vid = assert_sim_vm(vmid, protected or set())
     # Run the script in the guest and wait for it.
+    shell = (["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
+             if powershell else ["bash", "-c", script])
     rc, out, _ = await _run(["qm", "guest", "exec", str(vid),
-                             "--timeout", str(exec_timeout), "--",
-                             "bash", "-c", script],
+                             "--timeout", str(exec_timeout), "--", *shell],
                             check=False, timeout=outer_timeout)
     if rc != 0 or not out:
         return None                      # the exec itself failed → UNKNOWN
