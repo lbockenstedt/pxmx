@@ -66,3 +66,21 @@ def test_a_failed_stamp_is_not_reported_as_success(monkeypatch):
     # falsy so the caller retries instead of recording a bogus success.
     _stub(monkeypatch, 0, '{"exitcode":2,"exited":1,"out-data":""}')
     assert not _run(pve_cmds.qm_guest_exec_shell(90083, "write-the-hostname"))
+
+
+@pytest.mark.parametrize("exitcode,expected", [(0, True), (1, False), (None, None)])
+def test_windows_hint_writer_uses_acknowledged_powershell(monkeypatch, exitcode, expected):
+    """Windows uses an argv-based command with the same strict guest acknowledgement."""
+    calls = []
+
+    async def command(argv, **kwargs):
+        """Return a guest-agent envelope, not the command-process status as proof."""
+        import json
+        calls.append(argv)
+        return 0, json.dumps({"exitcode": exitcode}).encode(), b""
+
+    monkeypatch.setattr(pve_cmds, "_run", command)
+    monkeypatch.setattr(pve_cmds, "assert_sim_vm", lambda v, p, **kw: int(v))
+    assert _run(pve_cmds.qm_guest_exec_shell(90083, "exit 0", powershell=True)) is expected
+    assert calls[0][-5:] == [
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "exit 0"]
