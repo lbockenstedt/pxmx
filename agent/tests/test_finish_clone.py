@@ -42,11 +42,13 @@ sys.modules["pxmx_agent_src_fc.cs_guard"] = _cg
 
 
 class _Pve:
-    def __init__(self, comes_back=True):
+    def __init__(self, comes_back=True, usb_bus="3-1.2"):
         self.shell = []
         self.exec = []
         self.comes_back = comes_back
         self.rebooted = False
+        # The live host bus the VM's usb0 passes through (None = no USB device).
+        self.usb_bus = usb_bus
 
     async def qm_agent_ping(self, vmid, **kw):
         return not self.rebooted or self.comes_back
@@ -60,10 +62,33 @@ class _Pve:
         self.rebooted = True
 
     async def qm_config(self, vmid):
-        return {"name": "x"}
+        """Return a realistic config: usb0 carries the VM's current host bus."""
+        cfg = {"name": "x"}
+        if self.usb_bus:
+            cfg["usb0"] = f"host={self.usb_bus},usb3=1"
+        return cfg
 
     async def vm_action_any(self, vmid, action, **kw):
         self.exec.append(("vm_action_any", action))
+
+
+# Host buses the fake USB/IP guard reports as exported (set per test).
+_EXPORTED = set()
+
+
+async def _fake_require_local_usb(bus, agent):
+    """Stand-in for the USB/IP export guard so tests never read host /sys."""
+    if bus in _EXPORTED:
+        raise RuntimeError(f"USB bus {bus} is exported through USB/IP")
+
+
+@pytest.fixture(autouse=True)
+def _fake_usb_guard(monkeypatch):
+    """Keep the real writer; replace only the hardware-backed local-USB check."""
+    _EXPORTED.clear()
+    monkeypatch.setattr(_prov, "_require_local_usb", _fake_require_local_usb)
+    yield
+    _EXPORTED.clear()
 
 
 class _Clock:
@@ -310,3 +335,59 @@ def test_pci_settle_reboot_entry_fires(monkeypatch):
         _prov._run_post_prov_reboot_queue(_Agent(), state))
     assert ("reboot",) in pve.exec
     assert state["post_prov_reboot"] == {}
+
+
+@pytest.mark.parametrize("case", ["moved", "exported", "absent"])
+def test_finish_clone_skips_hint_when_bus_not_owned(monkeypatch, case):
+    """finish_clone checks the VM's live usb0 bus and the local-USB guard before
+    any hint write; a stale or exported bus never reaches the guest."""
+    pve = _Pve(usb_bus={"moved": "3-9", "exported": "3-1.2", "absent": None}[case])
+    if case == "exported":
+        _EXPORTED.add("3-1.2")
+    state, ok = _run(monkeypatch, pve, bus="3-1.2", dtype="wired")
+    assert not ok
+    assert not any("sim_phy=" in s for s in pve.shell)
+    # The unacknowledged USB flag keeps the VM queued for retry, not destroyed.
+    assert state["post_prov_retry"]["90003"]["bus"] == "3-1.2"
+    assert ("vm_action_any", "destroy") not in pve.exec
+
+
+def _retry_once(monkeypatch, pve, ack=True):
+    """Run one post-prov retry pass for VM 90003 on bus 3-1.2; return state and writes."""
+    writes = []
+    monkeypatch.setitem(sys.modules, "pxmx_agent_src_fc.cs_sim", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "pxmx_agent_src_fc.pve_cmds", pve)
+
+    async def shell(vmid, script, **kw):
+        """Record every guest script; only the hint write uses the ack value."""
+        writes.append(script)
+        return ack if "sim_phy=" in script else True
+
+    pve.qm_guest_exec_shell = shell
+    state = {"vmid_to_bus": {"90003": "3-1.2"}, "post_prov_retry": {
+        "90003": {"bus": "3-1.2", "start_ts": 0, "last_ts": 0, "device_type": "wired"}}}
+    asyncio.run(_prov._run_post_prov_retry_queue(_Agent(), state))
+    return state, writes
+
+
+@pytest.mark.parametrize("case", ["moved", "exported"])
+def test_retry_skips_hint_and_keeps_entry_when_bus_not_owned(monkeypatch, case):
+    """A responsive VM whose bus moved or was exported gets no hint write, no
+    update.sh and no reboot; the entry stays queued (never destroyed)."""
+    pve = _Pve(usb_bus="3-9" if case == "moved" else "3-1.2")
+    if case == "exported":
+        _EXPORTED.add("3-1.2")
+    state, writes = _retry_once(monkeypatch, pve)
+    assert not any("sim_phy=" in s for s in writes)
+    assert not any("update.sh" in s for s in writes)
+    assert pve.exec == []
+    entry = state["post_prov_retry"]["90003"]
+    assert entry["last_ts"] > 0, "a refused write must still back off the entry"
+
+
+def test_retry_writes_hint_while_bus_still_owned(monkeypatch):
+    """Current ownership, not exported: the acknowledged write clears the entry."""
+    pve = _Pve(usb_bus="3-1.2")
+    state, writes = _retry_once(monkeypatch, pve, ack=True)
+    assert any("sim_phy=ethernet" in s for s in writes)
+    assert "90003" not in state["post_prov_retry"]

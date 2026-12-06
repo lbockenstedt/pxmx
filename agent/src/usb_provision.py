@@ -4616,7 +4616,7 @@ async def finish_clone(agent, vmid: int, name: str,
     phy_ok = not dtype
     if dtype:
         for _ in range(3):
-            if await _write_usb_phy_override(agent, vmid, dtype):
+            if await _write_usb_phy_override(agent, vmid, dtype, bus=bus):
                 phy_ok = True
                 break
             await asyncio.sleep(5)
@@ -4715,7 +4715,8 @@ async def _run_post_prov_retry_queue(agent, state: Dict[str, Any]) -> bool:
         # Responded: run update.sh and drop the entry.
         if responded:
             dtype = entry.get("device_type")
-            if dtype and not await _write_usb_phy_override(agent, vmid, dtype, cfg=cfg):
+            if dtype and not await _write_usb_phy_override(
+                    agent, vmid, dtype, cfg=cfg, bus=bus):
                 # A healthy VM with a failed write must never enter the
                 # unresponsive-guest destruction branch.
                 entry["last_ts"] = now
