@@ -74,7 +74,7 @@ example `<session folder>/files/review/<repo>`).
 
    Optional local/free preparatory passes may use these same prompts. They
    follow step 6's progress rule, but never replace the frontier approvals
-   required before a push.
+   normally required before a push.
 
    Pick the model:
    - First the `review.ladder` model (cheap), as a filter. Fix its real
@@ -175,7 +175,7 @@ example `<session folder>/files/review/<repo>`).
      corner case. An invalid reject does not count as a scored remediation
      round; retry it once, then stop and report if it remains invalid.
      An invalid reject is not an approval: both panels still need an `Approve`
-     at the unchanged confidence bar before a normal push.
+     at the unchanged confidence bar before a normal push (step 7).
    - On a fix for a live outage (fleet rule 1.7), read every critique from
      both panels, `Approve` ones included, and sort each concrete finding.
      A regression the fix brings in, a security hole or a cross-tenant leak
@@ -200,16 +200,24 @@ example `<session folder>/files/review/<repo>`).
    - Every cloud call, including coordinator tokens, remains subject to the
      daily spend gate. Local iteration is not permission to bypass it or
      repeatedly retry a failing local model.
-   - When stopping, do not push (unless step 7's outage exception applies);
-     report the remaining findings. AB's automated cloud remediation limits
-     are unchanged. Both final frontier panels must still Approve at 0.90
-     or more: unlimited useful local preparation does not lower that bar.
+   - When stopping, report the remaining findings and do not push unless
+     step 7's outage exception or explicit human override applies. AB's
+     automated cloud remediation limits are unchanged. Both final frontier
+     panels must still Approve at 0.90 or more for a normal push: unlimited
+     useful local preparation does not lower that bar.
 
    If the frontier reviewer still fails after a re-run, stop and report that the reviewers could not
    run (model, auth or tool error), not a finding.
-7. Push only once both panels pass. The one exception is a fix for a live
-   outage (fleet rule 1.7). It may be pushed while a panel still fails
-   when smoke.sh passes, both panels' reviewers gave a verdict (a failed
+7. Push only once both panels pass, unless a human explicitly overrides the
+   review gate for this change after being told the missing approvals and
+   open findings (fleet rule 1.5). Record that permission and the findings
+   in the PR or commit, and open a separate issue for each deferred finding.
+   This is not an automated review approval and does not waive smoke, CI,
+   branch protections or AB's own review bar.
+
+   The other exception is a fix for a live outage (fleet rule 1.7). It may
+   be pushed while a panel still fails when smoke.sh passes, both panels'
+   reviewers gave a verdict (a failed
    run or a missing reply never qualifies), and every open finding is
    one that may wait under step 5. Promote it once CI passes, then run the
    live check on the outage and on what worked before the fix. Keep the fix

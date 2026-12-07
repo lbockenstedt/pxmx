@@ -131,15 +131,17 @@ The user should always know what the work cost. For each request:
 AB's review panels catch what a single local review misses (state
 conflation, missed sibling cases). Before every `git push` to dev in a
 fleet repo, and before pushing a fix onto an open promotion branch, run
-the fleet `review` skill (lm/.claude/skills/review) and push only when both panels approve
-(except a live-outage fix under fleet rule 1.7: once both panels have
-run, ship it with the open corner cases recorded, and review the
-follow-ups in a new commit once the system is back). Do not
+the fleet `review` skill (lm/.claude/skills/review) and push only when both panels approve,
+except for a live-outage fix under fleet rule 1.7 or a human override under
+rule 1.5. An override requires explicit permission for the change after the
+person is told the missing approvals and open findings; record it and the
+findings in the PR or commit and file each deferred finding. Do not
 write your own review prompt: the skill uses AB's own prompts, rules and
 agents, so the two never drift. Each panel gets ONE reviewer at a time from the
 `review` section of `lm/.github/model-policy.json`: the cheap model first as a
 filter, then a frontier model of another vendor, whose Approve at 0.90 or
-more is the only verdict that lets you push. When AB's review
+more normally gates the push. An override is not an automated AB approval
+and does not change AB's review bar, smoke, CI or branch protections. When AB's review
 changes, change it in ab (`pr_review.py`, `fix_engine.py`), not here.
 Fleet rules (`~/vscode/AGENTS.md`), agents (`~/vscode/.github/agents`)
 and skills are links/registrations of lm's files, never copies.

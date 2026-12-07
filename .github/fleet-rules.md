@@ -47,8 +47,13 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
      `smoke.sh --install-hook`.
    - A local session (Copilot, Claude or any other tool) also runs the
      `review` skill before every push to dev or onto a promotion branch, and
-     pushes only when both of AB's review panels approve. The one exception
-     is a fix for a live outage (rule 7).
+     pushes only when both of AB's review panels approve, except for a live
+     outage (rule 7) or an explicit human override for that change. Before
+     an override, explain the missing approvals and open findings to the
+     person; record their permission and the findings in the PR or commit,
+     and open a separate issue for each deferred finding. The override does
+     not waive smoke, CI or branch protections; it is not an AB automated
+     approval and does not change AB's review bar.
    - After a deploy, check the live result: login works, the page renders,
      and the data shows up end to end in LM, NetBox, Zabbix and ClearPass.
    - An audit is not finished until the findings are fixed and verified.
