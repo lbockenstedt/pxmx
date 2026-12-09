@@ -6,20 +6,22 @@
      Edits made to a copy are overwritten. -->
 
 These rules apply to every change in every Lab Manager (LM) repo, whoever
-makes it: a person, Copilot, Claude, another agent, or AppBuilder (AB). They
+makes it: a person, any AI agent or harness, or AppBuilder (AB). They
 come from the owner's working sessions, and each one exists because breaking
 it has caused a real defect or rework. A change that breaks a rule is a
 defect even when the code works.
 
 How the rules are used:
 
-- **Copilot, Codex, Cursor and similar tools** load them from `AGENTS.md`.
+- **Interactive AI harnesses** load these fleet rules from `AGENTS.md` and
+  the shared operating rules from `.github/ai-rules.md` (via each harness's
+  auto-synced loader).
 - **AB** puts them into every fix, build and review prompt.
 - **The CI checks** in the [Enforcement map](#enforcement-map) enforce the
   mechanical ones.
 
-Specialist agents live in `.github/agents/`; pick one in Copilot with
-`/agent`. Step-by-step recipes (skills) live in `lm/.claude/skills/`.
+Specialist agents live in `.github/agents/`. Step-by-step recipes (skills)
+live in the synced skills directory registered in `.agents/skills.json`.
 
 ## 1. How to work (people and agents)
 
@@ -45,7 +47,7 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
      stops at the first failure. GitHub CI is the backstop, not the first
      place a failure shows up. Install it as a pre-push hook with
      `smoke.sh --install-hook`.
-   - A local session (Copilot, Claude or any other tool) also runs the
+   - A local AI session (in any harness) also runs the
      `review` skill before every push to dev or onto a promotion branch, and
      pushes only when both of AB's review panels approve, except for a live
      outage (rule 7) or an explicit human override for that change. Before
@@ -59,8 +61,8 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
    - An audit is not finished until the findings are fixed and verified.
    - When something can't be diagnosed, add logging or diagnostics-page data
      instead of guessing.
-6. **Commit trailer.** Commits made with an AI assistant end with
-   `Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>`.
+6. **Commit trailer.** Commits made with an AI assistant include an
+   attribution `Co-authored-by:` trailer for the assistant used.
 7. **Outage fixes ship first; corner cases follow.** When production is
    broken (a live function is down or wrong for users right now), a fix may
    be pushed and promoted before both review panels approve, when all of
@@ -140,9 +142,8 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
      own change (rule 4).
    - **Design review before a new mechanism.** Before adding a mechanism
      mid-review to fix a finding (a ledger, a refresh floor, a fingerprint,
-     a sweep), get a design review of it from a second model (in Copilot,
-     the `rubber-duck` agent) or from the owner. Each new mechanism brings
-     edge cases of its own.
+     a sweep), get a design review of it from a second model or from the
+     owner. Each new mechanism brings edge cases of its own.
    - **Log follow-ups; don't start them.** Open a separate GitHub issue for
      each concrete corner case, link it in the review or PR, and continue
      the current change without fixing the corner case in that change.
@@ -171,14 +172,14 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
       today's spend (`python3 .github/hooks/ai_budget.py status`) and
       confirm that no local option fits.
     - The daily gate stops runaway sessions; it is not a budget. At about
-      $100 of cloud AI in a local day, Copilot CLI refuses new work (cloud
-      sub-agents, workflows, agent messages and `copilot -p` runs), and AB
-      stops calling Copilot. Work already running finishes, so it need not
-      be retried. $25 past the gate, Copilot CLI refuses every tool call of
-      a session that used a cloud model that day, to stop a runaway. A
-      session on local models only keeps working. In the last $25 before
-      the gate, new cloud sub-agents are refused. The numbers are in
-      `.github/ai-budget.json`.
+      $100 of cloud AI in a local day, the CLI spend gate refuses new cloud
+      work (cloud sub-agents, workflows, agent messages and non-interactive
+      cloud runs), and AB stops calling paid cloud workers. Work already
+      running finishes, so it need not be retried. $25 past the gate, the
+      spend gate refuses every tool call of a session that used a cloud model
+      that day, to stop a runaway. A session on local models only keeps
+      working. In the last $25 before the gate, new cloud sub-agents are
+      refused. The numbers are in `.github/ai-budget.json`.
     - The main session tracks the gate: it checks the spend before it
       dispatches work, starts nothing new once the gate is closed, lets
       work in flight finish, then stops and tells the user.
@@ -214,8 +215,9 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
    files stay out of git.
 7. **Fleet-owned files are edited only in lm:**
    - this file;
+   - `.github/ai-rules.md` (and the harness loaders generated or synced from it);
    - `.github/agents/`;
-   - `.claude/skills/`;
+   - the synced skills directory and `.agents/skills.json`;
    - `.github/hooks/` and `.github/ai-budget.json` (the AI spend gate);
    - the `*-reusable.yml` workflows.
 
@@ -284,7 +286,7 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
    gain. Large state is split into one file per tenant, and written less
    often. Reading another tool's SQLite file, writing nothing to it, is
    allowed: mark the import `# read-only` and open the file with `mode=ro`
-   (the AI spend gate reads Copilot CLI's usage log this way).
+   (the AI spend gate reads the local CLI usage log this way).
 2. **The hub keeps no long-term data.** Local data is a cache; long-term
    reporting belongs to the downstream system.
 3. **Caching contract** (`lm/docs/caching-contract.md`):
@@ -493,8 +495,8 @@ Specialist agents live in `.github/agents/`; pick one in Copilot with
 ## 10. AppBuilder (AB)
 
 1. AB follows every rule above. It also loads this file, the agents in
-   `lm/.github/agents/` (matched by `metadata.ab-match`) and the skills in
-   `lm/.claude/skills/`.
+   `lm/.github/agents/` (matched by `metadata.ab-match`) and the synced
+   skills directory.
 2. AB uses only frontier models from its curated list, picked automatically
    from the configured list. Ollama can be selected but is never picked
    automatically.
@@ -536,7 +538,7 @@ reviewers and the AB panel.
 | `check-direction` (branch flow), VERSION guard | `branch-flow` / `promote.yml` | 2.1, 2.2 |
 | PR intent statement | AB review panel | 2.4 |
 | Call-rate and NetBox churn health check (writes per hour, flapping fields, commands called far above their refresh interval) | AB hub health check | 4.8 |
-| AI spend gate (`.github/hooks/ai_budget.py`: past the daily gate, refuses new work (cloud sub-agents, workflows, agent messages, `copilot -p`); $25 past it, refuses every tool call of sessions that used a cloud model today; near it, refuses cloud sub-agents; always refuses an agent's reopen) | Copilot CLI hooks (`.github/hooks/fleet-hooks.json`) in a trusted folder; AB's LLM client | 1.10 |
+| AI spend gate (`.github/hooks/ai_budget.py`: past the daily gate, refuses new cloud work; $25 past it, refuses every tool call of sessions that used a cloud model today; near it, refuses cloud sub-agents; always refuses an agent's reopen) | CLI hooks (`.github/hooks/fleet-hooks.json`) in a trusted folder; AB's LLM client | 1.10 |
 
 See `lm/docs/ci-checks.md` for what each check does and how to run it
 locally.
