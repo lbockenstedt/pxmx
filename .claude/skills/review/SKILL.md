@@ -86,13 +86,28 @@ example `<session folder>/files/review/<repo>`).
      step 5; after the fix, re-run the frontier model (the cheap pass is
      optional then).
 
-   Every tool, Copilot included, runs the reviewer with the Copilot CLI
-   from `<repo path>` and saves its output in `<dir>/<panel>-<model>.out`:
+   Run the reviewer using **the active harness's own CLI and cloud model
+   instance** at `medium` effort by default (escalate to `high` only if the
+   review keeps failing or needs deeper diagnosis), from `<repo path>`, and
+   save its output in `<dir>/<panel>-<model>.out`:
 
-       copilot -p "<reviewer prompt>" --model <model> -s --add-dir <dir> \
-           --allow-tool view --allow-tool grep --allow-tool glob \
-           --usage-output-file <dir>/<panel>-<model>-<round>.usage.json \
-           > <dir>/<panel>-<model>.out
+   - From a Copilot session (uses Copilot's model instance; replace `medium`
+     with `high` only on escalation):
+
+         copilot -p "<reviewer prompt>" --model <model> --reasoning-effort medium -s --add-dir <dir> \
+             --allow-tool view --allow-tool grep --allow-tool glob \
+             --usage-output-file <dir>/<panel>-<model>-<round>.usage.json \
+             > <dir>/<panel>-<model>.out
+
+   - From an Antigravity (`agy`) session (uses AGY's own Opus/Sonnet model
+     instance, e.g. `claude-opus-5-5-medium` or `claude-sonnet-5-5-medium`,
+     escalating to `-high` / `--effort high` only after repeated failures;
+     pass the contents of `<dir>/<panel>.txt` inline with a read-only
+     no-shell instruction because headless `agy -p` denies shell commands):
+
+         agy -p "Read-only review; do not run shell commands. $(cat <dir>/<panel>.txt)" \
+             --model <agy-model> --effort medium --disable-slash-commands \
+             > <dir>/<panel>-<model>.out
 
    The usage file holds the run's cost. Record every run in the model ledger
    (the `model-ledger` skill), retries and runs with no verdict included,

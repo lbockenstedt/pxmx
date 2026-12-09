@@ -80,8 +80,13 @@ Rules:
   command; review its diff before building on it.
 - Edits of 5 lines or fewer stay with the coordinator: starting a worker
   costs more than the edit.
-- Keep the policy's effort (`medium`) for routine work. Use `high` only for
-  hard design or diagnosis, and say so. Never use `max`.
+- Use the active harness's own cloud model instance whenever cloud coding or
+  frontier review is required, rather than calling a different harness's cloud
+  quota when the current tool provides that model class.
+- Keep the policy's effort (`medium`) by default for all cloud coding,
+  review, and coordinator work (including Opus/Sonnet-class models). Escalate
+  to `high` only when a task keeps failing or needs hard design or diagnosis,
+  and say so. Never use `max`.
 - Check the spend gate before dispatching cloud work
   (`python3 .github/hooks/ai_budget.py status` in a fleet repo). Once it is
   closed, dispatch nothing new: let workers already running finish, review
