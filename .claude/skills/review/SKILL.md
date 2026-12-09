@@ -74,7 +74,7 @@ example `<session folder>/files/review/<repo>`).
 
    Optional local/free preparatory passes may use these same prompts. They
    follow step 6's progress rule, but never replace the frontier approvals
-   required before a push.
+   normally required before a push.
 
    Pick the model:
    - First the `review.ladder` model (cheap), as a filter. Fix its real
@@ -86,13 +86,28 @@ example `<session folder>/files/review/<repo>`).
      step 5; after the fix, re-run the frontier model (the cheap pass is
      optional then).
 
-   Every tool, Copilot included, runs the reviewer with the Copilot CLI
-   from `<repo path>` and saves its output in `<dir>/<panel>-<model>.out`:
+   Run the reviewer using **the active harness's own CLI and cloud model
+   instance** at `medium` effort by default (escalate to `high` only if the
+   review keeps failing or needs deeper diagnosis), from `<repo path>`, and
+   save its output in `<dir>/<panel>-<model>.out`:
 
-       copilot -p "<reviewer prompt>" --model <model> -s --add-dir <dir> \
-           --allow-tool view --allow-tool grep --allow-tool glob \
-           --usage-output-file <dir>/<panel>-<model>-<round>.usage.json \
-           > <dir>/<panel>-<model>.out
+   - From a Copilot session (uses Copilot's model instance; replace `medium`
+     with `high` only on escalation):
+
+         copilot -p "<reviewer prompt>" --model <model> --reasoning-effort medium -s --add-dir <dir> \
+             --allow-tool view --allow-tool grep --allow-tool glob \
+             --usage-output-file <dir>/<panel>-<model>-<round>.usage.json \
+             > <dir>/<panel>-<model>.out
+
+   - From an Antigravity (`agy`) session (uses AGY's own Opus/Sonnet model
+     instance, e.g. `claude-opus-5-5-medium` or `claude-sonnet-5-5-medium`,
+     escalating to `-high` / `--effort high` only after repeated failures;
+     pass the contents of `<dir>/<panel>.txt` inline with a read-only
+     no-shell instruction because headless `agy -p` denies shell commands):
+
+         agy -p "Read-only review; do not run shell commands. $(cat <dir>/<panel>.txt)" \
+             --model <agy-model> --effort medium --disable-slash-commands \
+             > <dir>/<panel>-<model>.out
 
    The usage file holds the run's cost. Record every run in the model ledger
    (the `model-ledger` skill), retries and runs with no verdict included,
@@ -175,7 +190,7 @@ example `<session folder>/files/review/<repo>`).
      corner case. An invalid reject does not count as a scored remediation
      round; retry it once, then stop and report if it remains invalid.
      An invalid reject is not an approval: both panels still need an `Approve`
-     at the unchanged confidence bar before a normal push.
+     at the unchanged confidence bar before a normal push (step 7).
    - On a fix for a live outage (fleet rule 1.7), read every critique from
      both panels, `Approve` ones included, and sort each concrete finding.
      A regression the fix brings in, a security hole or a cross-tenant leak
@@ -200,16 +215,24 @@ example `<session folder>/files/review/<repo>`).
    - Every cloud call, including coordinator tokens, remains subject to the
      daily spend gate. Local iteration is not permission to bypass it or
      repeatedly retry a failing local model.
-   - When stopping, do not push (unless step 7's outage exception applies);
-     report the remaining findings. AB's automated cloud remediation limits
-     are unchanged. Both final frontier panels must still Approve at 0.90
-     or more: unlimited useful local preparation does not lower that bar.
+   - When stopping, report the remaining findings and do not push unless
+     step 7's outage exception or explicit human override applies. AB's
+     automated cloud remediation limits are unchanged. Both final frontier
+     panels must still Approve at 0.90 or more for a normal push: unlimited
+     useful local preparation does not lower that bar.
 
    If the frontier reviewer still fails after a re-run, stop and report that the reviewers could not
    run (model, auth or tool error), not a finding.
-7. Push only once both panels pass. The one exception is a fix for a live
-   outage (fleet rule 1.7). It may be pushed while a panel still fails
-   when smoke.sh passes, both panels' reviewers gave a verdict (a failed
+7. Push only once both panels pass, unless a human explicitly overrides the
+   review gate for this change after being told the missing approvals and
+   open findings (fleet rule 1.5). Record that permission and the findings
+   in the PR or commit, and open a separate issue for each deferred finding.
+   This is not an automated review approval and does not waive smoke, CI,
+   branch protections or AB's own review bar.
+
+   The other exception is a fix for a live outage (fleet rule 1.7). It may
+   be pushed while a panel still fails when smoke.sh passes, both panels'
+   reviewers gave a verdict (a failed
    run or a missing reply never qualifies), and every open finding is
    one that may wait under step 5. Promote it once CI passes, then run the
    live check on the outage and on what worked before the fix. Keep the fix
