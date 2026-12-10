@@ -72,9 +72,24 @@ example `<session folder>/files/review/<repo>`).
    > git repo at `<repo path>`; read any file there to check a claim before
    > rejecting on it. Reply with only the JSON object the prompt asks for.
 
-   Optional local/free preparatory passes may use these same prompts. They
-   follow step 6's progress rule, but never replace the frontier approvals
-   normally required before a push.
+   **Mandatory free / zero-cost pre-review pass first (fleet rule 1.10):**
+   Before invoking any paid cloud reviewer, run a preparatory review pass on
+   these same prompts using available free resources — OpenRouter `:free`
+   (Nemotron priority, **non-sensitive diffs only**), configured private
+   local/remote Ollama GPUs (max 1 concurrent request per GPU), or the
+   private Lab Manager LLM pool — and fix every real finding at $0. Never
+   send security, auth, tenant, or credential diffs to third-party free
+   endpoints (fleet rule 5.2); use only private local/remote GPUs or the
+   private LM pool for those diffs, or skip directly to cloud if no private
+   free endpoint is available. Move to the cloud frontier reviewer only once
+   one of these exits holds: the free pass is clean, the free pass stalled
+   with no measurable progress on remaining findings (step 6), the diff is
+   sensitive with no private free endpoint available, every eligible free
+   endpoint is verified offline/exhausted, or the human explicitly authorizes
+   a bypass for this change (for example, *"Bypass the free models and use
+   `<model>`"*). Naming a cloud model only chooses which cloud model runs
+   *after* the free pass finishes. Free passes follow step 6's progress rule,
+   and do not replace the final frontier approvals required before a push.
 
    Pick the model:
    - First the `review.ladder` model (cheap), as a filter. Fix its real

@@ -159,10 +159,50 @@ live in the synced skills directory registered in `.agents/skills.json`.
    added mid-review each brought new findings, so it took 16 rounds.
    Separately, one request turned into about ten changes, five of them a
    chain of follow-ups.
-10. **Cloud AI is scarce: local models first, and a daily spend gate.**
-    - Use local or free models (the `local-*` agents, `ollama/*` and
-      `llamacpp/*` models) for every task they can do, even when they are
-      slower.
+10. **Cloud AI is scarce: free/zero-cost models first, explicit human bypass only, and a daily spend gate.**
+    - **Free / zero-cost resources first (hard pre-cloud gate):** Both
+      interactive sessions (in any AI harness) and
+      AppBuilder (AB) must always try free / zero-cost resources first —
+      OpenRouter `:free` (Nemotron priority, for non-sensitive diffs only),
+      configured private local or remote Ollama GPUs (`local-*` agents,
+      `ollama/*`, `llamacpp/*`), and the private Lab Manager LLM pool —
+      before spending any paid cloud tokens, even when they are slower.
+    - **Sensitive diffs stay private (rule 5.2):** Never send security,
+      auth, tenant, or credential diffs to third-party free endpoints such
+      as OpenRouter `:free`. Use only private zero-cost endpoints (the
+      private Lab Manager LLM pool or a private Ollama GPU), or keep the
+      work on the coordinator / private review path when no private free
+      endpoint fits.
+    - **Mandatory pre-task check & explicit human bypass only:** Before
+      starting any non-trivial coding, scouting, or review task (beyond
+      trivial 1–2 call lookups or the 5-line coordinator exception in
+      `.github/ai-rules.md`), verify free-tier availability and confirm the
+      free tier runs first. Never skip the free tier unless one of these
+      explicit exits holds:
+      - the free pass completed cleanly (normal progression to final
+        frontier review);
+      - the free pass stalled or stopped making measurable progress on
+        remaining findings;
+      - the task class is unsuitable for free/local offloading (security,
+        auth, tenant, credential, design, or live operations);
+      - every eligible free endpoint is verified offline or exhausted; or
+      - a human explicitly authorizes a bypass for that task (for example,
+        *"Bypass the free models and use `<model>`"*). Naming a cloud model
+        (such as *"use `<model>` to review"*) only selects which cloud model
+        runs *after* the free pass finishes — it never authorizes skipping
+        the free pass.
+    - **AB parity:** AB enforces the same zero-cost-first workflow
+      (`openrouter_free_first` → Lab Manager LLM pool, see `ab/docs/ab.md`
+      and `lm/docs/llm.md`) and never bypasses free models to paid cloud
+      unless a human overrides settings in AB; AB climbs to paid cloud only
+      on normal progression (free filter pass approved for final frontier
+      review), free-tier stall (`free_stall_limit`), or when all eligible
+      free endpoints are unavailable/exhausted.
+    - **Per-GPU concurrency = 1:** Send at most one request at a time to
+      each Ollama GPU host; overflow any additional parallel work to
+      OpenRouter `:free` (Nemotron first, non-sensitive work) and the Lab
+      Manager LLM pool. Never hardcode workstation or remote GPU IPs or
+      keys in shared repos (rule 3.7).
     - Local/free review and remediation have no fixed round ceiling while
       making measurable progress; stop when stuck or looping. Paid/cloud
       round limits apply only to cloud-assisted rounds. Local-only rounds
@@ -170,7 +210,7 @@ live in the synced skills directory registered in `.agents/skills.json`.
       count toward the spend gate. Final push approval requirements remain.
     - Before using a cloud model or starting a cloud sub-agent, check
       today's spend (`python3 .github/hooks/ai_budget.py status`) and
-      confirm that no local option fits.
+      confirm that one of the explicit exits above holds.
     - The daily gate stops runaway sessions; it is not a budget. At about
       $100 of cloud AI in a local day, the CLI spend gate refuses new cloud
       work (cloud sub-agents, workflows, agent messages and non-interactive
@@ -497,9 +537,11 @@ live in the synced skills directory registered in `.agents/skills.json`.
 1. AB follows every rule above. It also loads this file, the agents in
    `lm/.github/agents/` (matched by `metadata.ab-match`) and the synced
    skills directory.
-2. AB uses only frontier models from its curated list, picked automatically
-   from the configured list. Ollama can be selected but is never picked
-   automatically.
+2. For its **paid cloud stage** (after free/zero-cost filters approve, stall,
+   or are exhausted per rule 1.10), AB uses only frontier models from its
+   curated list, picked automatically from the configured list. Local Ollama
+   can be selected manually in Settings, while zero-cost routing uses
+   OpenRouter `:free` and the Lab Manager LLM pool.
 3. AB never lowers its 0.90 confidence bar, and never loops on remediation
    when the results haven't changed.
 4. Every AB feature has a config knob. Work submitted through chat goes
