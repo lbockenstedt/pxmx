@@ -114,6 +114,20 @@ FIX_ACCESS_TIMEOUT_S = 120
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]*$")
 # Debian package name, optionally arch-qualified. Same rule as the helper's.
 _PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.\-]*(:[a-z0-9\-]+)?$")
+# apt prints "404  Not Found" (two spaces) when a repository no longer has a file.
+_APT_404_RE = re.compile(r"\b404\s+Not Found", re.IGNORECASE)
+
+
+def _apt_failure_hint(stderr: str) -> str:
+    """Distinguish stale package indexes from a missing repository."""
+    if "unable to change to root gid" in (stderr or ""):
+        return " — check the service's systemd capability bounds for sudo; reinstall the corrected unit"
+    if _APT_404_RE.search(stderr or ""):
+        return (" — refresh package lists and check mirror synchronization; if the "
+                "repository still returns 404, this OS release may be past "
+                "end of support (its repository moved to an archive); fix the apt "
+                "sources or upgrade the OS")
+    return ""
 
 
 def _is_root() -> bool:
@@ -130,7 +144,8 @@ def _privileged(action: str, args: Optional[List[str]] = None) -> List[str]:
         return ["sudo", "-n", HELPER, action, *args]
     # Root nodes run the equivalent command directly.
     direct = {
-        "update": ["apt-get", "update", "-qq", *_lock_flags(_CHECK_LOCK_TIMEOUT_S)],
+        "update": ["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any",
+                   *_lock_flags(_CHECK_LOCK_TIMEOUT_S)],
         "dist-upgrade": ["apt-get", "dist-upgrade", "-y", *_APT_CONF,
                          *_lock_flags(_APPLY_LOCK_TIMEOUT_S)],
         "upgrade-only": ["apt-get", "install", "--only-upgrade", "-y", *_APT_CONF,
@@ -151,7 +166,7 @@ def _privilege_blocker() -> str:
             "node's installer")
 
 
-def _run(argv: List[str], timeout: int) -> subprocess.CompletedProcess:
+def _run(argv: List[str], timeout: float) -> subprocess.CompletedProcess:
     """Run a command with captured text output, a timeout, and the non-interactive apt env."""
     # Capture stdout/stderr as text and apply the apt env.
     return subprocess.run(argv, capture_output=True, text=True,
@@ -262,6 +277,35 @@ def installed_packages() -> List[List[str]]:
     return rows
 
 
+def _refresh_lists() -> subprocess.CompletedProcess:
+    """Retry only APT lists-lock contention; DPkg::Lock::Timeout does not cover it."""
+    started = time.monotonic()
+    while True:
+        remaining = CHECK_TIMEOUT_S - (time.monotonic() - started)
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("apt-get update", CHECK_TIMEOUT_S)
+        result = _run(_privileged("update"), remaining)
+        busy = "Could not get lock /var/lib/apt/lists/lock" in (result.stderr or "")
+        if not result.returncode or not busy or time.monotonic() - started >= _CHECK_LOCK_TIMEOUT_S:
+            return result
+        time.sleep(5)
+
+
+def _dpkg_blocker() -> str:
+    """Numeric dpkg journal entries mean an active or interrupted transaction."""
+    try:
+        if any(name.isdecimal() for name in os.listdir("/var/lib/dpkg/updates")):
+            return ("dpkg has unfinished work; wait for active package jobs, then recheck. "
+                    "If still blocked, have the host administrator review dpkg --audit "
+                    "before completing configuration in a maintenance window")
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        logger.warning("Cannot inspect dpkg journal: %s", exc)
+        return "cannot inspect dpkg journal; check /var/lib/dpkg/updates permissions and retry"
+    return ""
+
+
 def check_updates(refresh: bool = True) -> Dict[str, Any]:
     """List pending OS package updates. Read-only — never installs anything."""
     # Not eligible: return an empty, successful result with the reason.
@@ -273,37 +317,47 @@ def check_updates(refresh: bool = True) -> Dict[str, Any]:
     # Non-fatal warnings and whether we have privilege to refresh.
     warnings: List[str] = []
     blocker = _privilege_blocker()
-    # Refresh the package lists if asked and allowed; failures only warn.
+    # Cached inventory is still useful, but never install from a failed refresh.
     if refresh and blocker:
         warnings.append("package lists not refreshed: " + blocker)
     elif refresh:
         try:
-            r = _run(_privileged("update"), CHECK_TIMEOUT_S)
-            if r.returncode != 0:
-                # A failing metadata refresh is reported, not fatal: the cached
-                # list is still useful, and a dead mirror shouldn't blank the panel.
-                warnings.append(f"apt-get update exited {r.returncode}: "
-                                f"{(r.stderr or '').strip()[:300]}")
+            r = _refresh_lists()
+            # Older installed helpers may return zero after a partial fetch.
+            err = r.stderr or ""
+            if r.returncode or "Failed to fetch" in err or "Some index files failed" in err:
+                warnings.append(f"apt-get update incomplete (exit {r.returncode}): "
+                                f"{(r.stderr or '').strip()[:300]}{_apt_failure_hint(r.stderr)}")
         except subprocess.TimeoutExpired:
             warnings.append(f"apt-get update timed out after {CHECK_TIMEOUT_S}s")
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"apt-get update failed: {exc}")
+    apply_blocker = blocker or _dpkg_blocker()
+    if not apply_blocker and warnings:
+        hint = _apt_failure_hint(warnings[0])
+        if not hint and "/var/lib/apt/lists/lock" in warnings[0]:
+            hint = " — APT lists are locked; wait for the other package job to finish"
+        apply_blocker = "package lists not refreshed; check APT sources and retry" + hint
+    features = FEATURES if blocker or not apply_blocker else [f for f in FEATURES if f != "fix_access"]
     # List upgradable packages; a failure here is an error.
     try:
         r = _run(["apt", "list", "--upgradable"], CHECK_TIMEOUT_S)
+        if r.returncode:
+            raise RuntimeError(f"apt list exited {r.returncode}")
         pkgs = _parse_upgradable(r.stdout)
     except Exception as exc:  # noqa: BLE001
         return {"status": "ERROR", "eligible": True, "flavor": cap["flavor"],
                 "message": f"listing upgradable packages failed: {exc}",
                 "packages": [], "count": 0, "reboot_required": _reboot_required(),
-                "warnings": warnings}
+                "warnings": warnings, "apply_blocker": apply_blocker or "package listing failed",
+                "features": features if blocker else [f for f in features if f != "fix_access"]}
     # Count security updates and return the full result plus the CVE inventory.
     sec = sum(1 for p in pkgs if p.get("security"))
     return {"status": "SUCCESS", "eligible": True, "flavor": cap["flavor"],
             "packages": pkgs, "count": len(pkgs),
             "security_count": sec, "other_count": len(pkgs) - sec,
             "reboot_required": _reboot_required(), "warnings": warnings,
-            "features": FEATURES, "apply_blocker": blocker,
+            "features": features, "apply_blocker": apply_blocker,
             "os": os_release(), "installed": installed_packages()}
 
 
@@ -345,6 +399,11 @@ def apply_updates(packages: Optional[List[str]] = None) -> Dict[str, Any]:
                     "message": f"invalid package name(s): {', '.join(bad[:10])}"}
     # Refresh and snapshot what is pending before the upgrade.
     before = check_updates(refresh=True)
+    if before.get("apply_blocker") or before.get("status") != "SUCCESS" or not before.get("eligible"):
+        return {"status": "ERROR", "eligible": before.get("eligible", True),
+                "message": (before.get("apply_blocker") or before.get("message")
+                            or before.get("reason") or "package preflight failed"),
+                "reboot_required": _reboot_required()}
     # Selective mode: upgrade only names that are still pending.
     if packages is not None:
         pending = {p.get("package") for p in before.get("packages") or []}
@@ -374,6 +433,10 @@ def apply_updates(packages: Optional[List[str]] = None) -> Dict[str, Any]:
                 "reboot_required": _reboot_required()}
     # Re-list (no refresh) to count what was applied.
     after = check_updates(refresh=False)
+    verified = after.get("status") == "SUCCESS" and after.get("eligible") and not after.get("apply_blocker")
+    if not verified and not r.returncode:
+        return {"status": "ERROR", "eligible": True, "reboot_required": _reboot_required(),
+                "message": "upgrade completed but remaining updates could not be verified; recheck before retrying"}
     # Success flag and a label for the error message.
     ok = r.returncode == 0
     step = "dist-upgrade" if packages is None else "package upgrade"
@@ -386,12 +449,14 @@ def apply_updates(packages: Optional[List[str]] = None) -> Dict[str, Any]:
         "packages_applied": selected,
         "skipped": skipped,
         "returncode": r.returncode,
-        "applied": max(0, int(before.get("count") or 0) - int(after.get("count") or 0)),
-        "remaining": int(after.get("count") or 0),
+        "applied": (max(0, int(before["count"]) - int(after["count"]))
+                    if verified else None),
+        "remaining": after.get("count") if verified else None,
         "reboot_required": _reboot_required(),
         "output": ((r.stdout or "") + (r.stderr or ""))[-4000:],
         "message": "" if ok else f"{step} exited {r.returncode}: "
-                                 f"{(r.stderr or '').strip()[-300:]}",
+                                 f"{(r.stderr or '').strip()[-300:]}"
+                                 f"{_apt_failure_hint(r.stderr)}",
     }
 
 
