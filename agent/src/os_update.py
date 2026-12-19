@@ -298,11 +298,9 @@ def _dpkg_blocker() -> str:
             return ("dpkg has unfinished work; wait for active package jobs, then recheck. "
                     "If still blocked, have the host administrator review dpkg --audit "
                     "before completing configuration in a maintenance window")
-    except FileNotFoundError:
-        return ""
     except OSError as exc:
         logger.warning("Cannot inspect dpkg journal: %s", exc)
-        return "cannot inspect dpkg journal; check /var/lib/dpkg/updates permissions and retry"
+        return "cannot inspect dpkg journal; check /var/lib/dpkg/updates and its permissions before retrying"
     return ""
 
 
