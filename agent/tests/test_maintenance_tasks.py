@@ -1064,6 +1064,8 @@ async def test_failed_task_retains_the_upid_record():
         await h.call()
     assert h.events == ["persist", "run", "persist", "read"]
     assert h.journal == saved(make_upid())
+
+
 @pytest.mark.asyncio
 async def test_unknown_status_timeout_retains_the_upid_record():
     h = Harness(replies=[{}])
@@ -1107,4 +1109,3 @@ async def test_verify_cancellation_propagates_and_retains_the_upid_record():
         await h.call()
     assert "clear" not in h.events
     assert h.journal == saved(make_upid())
-
