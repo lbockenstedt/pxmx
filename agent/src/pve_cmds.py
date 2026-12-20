@@ -14,8 +14,6 @@ unfiltered ``qm list | awk 'NR>1{print $1}'``.
 
 # Standard library: async subprocesses, JSON, logging, regex and timing.
 import asyncio
-import copy
-import fcntl
 import json
 import logging
 import os
@@ -27,8 +25,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Guard helpers that keep mutations limited to sim VMs.
 from .cs_guard import GuardError, assert_sim_vm, is_sim_vm
-from .ha_recovery import validate_recovery_record, validate_recovery_successor
-from .maintenance_tasks import validate_intent_record
 
 # Shared agent logger.
 logger = logging.getLogger("PxmxAgent")
@@ -967,226 +963,6 @@ def _save_shutdown(items: List[Dict[str, Any]]) -> None:
         raise PveError(f"maintenance state not saved: {e}") from e
 
 
-# --- durable single-host task-intent store (not wired to live guest actions yet) ---
-# One host-local record for one Proxmox maintenance task (see maintenance_tasks).
-# Host-local only: it does not exclude HA, other cluster nodes or external operators.
-# Callers run these synchronous helpers with asyncio.to_thread.
-_TASK_STATE = Path("/var/lib/lm/pve_maintenance_task.json")
-# Persistent lock file, never deleted. An flock on it serializes check and write.
-_TASK_LOCK = Path("/var/lib/lm/pve_maintenance_task.lock")
-
-
-def _load_task_intent() -> Optional[Dict[str, Any]]:
-    """The saved task intent, or None only when the state file does not exist.
-
-    Corrupt JSON, a wrong type or schema, or an unreadable file raise PveError,
-    so a damaged record is never read as "no task". Reads take no lock: writes
-    are atomic renames, so a reader sees the old record or the new one.
-    """
-    try:
-        raw = _TASK_STATE.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as e:
-        raise PveError(f"task intent unreadable: {e}") from e
-    try:
-        data = json.loads(raw)
-        validate_intent_record(data)
-    except (ValueError, RecursionError) as e:
-        raise PveError(f"task intent is invalid: {e}") from e
-    return data
-
-
-def _lock_task_state() -> int:
-    """Take a nonblocking exclusive flock on the task lock file and return its fd.
-
-    Closing the fd releases the lock. A lock held by another writer raises
-    PveError at once rather than waiting.
-    """
-    try:
-        _ensure_durable_dirs(_TASK_LOCK.parent)
-        fd = os.open(_TASK_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError as e:
-        raise PveError(f"task lock unavailable: {e}") from e
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as e:
-        os.close(fd)
-        raise PveError("task state is locked by another writer") from e
-    return fd
-
-
-def _check_task_transition(existing: Optional[Dict[str, Any]], record: Dict[str, Any]) -> None:
-    """Raise PveError unless ``record`` may be written over ``existing``.
-
-    Allowed: the first intent (no record yet, upid None), and exactly one update
-    from upid None to a valid UPID for the same immutable identity. Everything
-    else is refused: a second intent, a duplicate, another task, a UPID with no
-    intent, and any replacement of a UPID that is already saved.
-    """
-    if existing is None:
-        if record["upid"] is not None:
-            raise PveError("task UPID recorded without a saved intent")
-        return
-    if existing["upid"] is not None:
-        raise PveError("a task record already exists; its UPID is never replaced")
-    if record["upid"] is None:
-        raise PveError("a task record already exists; refusing a duplicate intent")
-    same = {k: v for k, v in existing.items() if k != "upid"} == \
-        {k: v for k, v in record.items() if k != "upid"}
-    if not same:
-        raise PveError("a different task record already exists; refusing to overwrite it")
-
-
-def _save_task_intent(record: Dict[str, Any]) -> None:
-    """Durably save one task intent, or add its UPID once.
-
-    Refused with PveError and nothing written when the record is invalid, the
-    state is corrupt or unreadable, the lock is held, or the transition is not
-    allowed (see _check_task_transition). The check and the write run under the
-    flock. A failure during the write leaves the previous record in place. An
-    OSError after the rename (the directory fsync) is still reported as
-    PveError, although the new record may already be visible.
-    """
-    try:
-        validate_intent_record(record)
-    except ValueError as e:
-        raise PveError(f"task intent is invalid: {e}") from e
-    fd = _lock_task_state()
-    try:
-        existing = _load_task_intent()  # corrupt or unreadable state refuses the write
-        _check_task_transition(existing, record)
-        _write_json_durably(_TASK_STATE, record)
-    except OSError as e:
-        raise PveError(f"task intent not saved: {e}") from e
-    finally:
-        os.close(fd)  # closing the fd releases the flock
-
-
-def _clear_task_intent(expected: Dict[str, Any]) -> None:
-    """Remove the saved task intent, but only if it is exactly ``expected``.
-
-    This clears the host-local record; it does NOT infer that the task finished.
-    The caller must first have established that the Proxmox task stopped and
-    that every guest and HA postcondition holds, and must serialize the
-    operation (no concurrent submit for the same guest). Calling this too early
-    drops the only record that says a task may still be running.
-
-    ``expected`` must be a valid intent record with a UPID; an intent with no
-    UPID is never cleared, because the task may or may not have started. The
-    check and the unlink run under the nonblocking flock, and the lock is always
-    released. Any refusal raises PveError and leaves the journal untouched:
-    invalid or missing ``expected``, no UPID, missing, corrupt or unreadable
-    state, a changed record, lock contention, or an unlink failure.
-
-    A failure of the directory fsync after the unlink is reported as PveError
-    with the outcome stated as uncertain: the record is already gone, but the
-    removal may not yet be durable across a power loss.
-    """
-    try:
-        validate_intent_record(expected)
-    except ValueError as e:
-        raise PveError(f"task intent is invalid: {e}") from e
-    if expected["upid"] is None:
-        raise PveError("refusing to clear a task intent with no UPID")
-    fd = _lock_task_state()
-    try:
-        existing = _load_task_intent()  # missing, corrupt or unreadable state refuses the clear
-        if existing is None:
-            raise PveError("no task intent to clear (missing or already cleared)")
-        if existing != expected:
-            raise PveError("task intent changed; refusing to clear a record that is not expected")
-        try:
-            _TASK_STATE.unlink()  # only this exact file; the lock is held
-        except FileNotFoundError as e:
-            raise PveError("task intent already cleared") from e
-        except OSError as e:
-            raise PveError(f"task intent not cleared: {e}") from e
-        try:
-            _fsync_dir(_TASK_STATE.parent)
-        except OSError as e:
-            raise PveError(f"task intent removed but directory fsync failed; "
-                           f"durability of the clear is uncertain: {e}") from e
-    finally:
-        os.close(fd)  # closing the fd releases the flock
-
-
-_HA_RECOVERY_STATE = Path("/var/lib/lm/pve_ha_recovery.json")
-
-
-def _load_ha_recovery() -> Optional[Dict[str, Any]]:
-    """Load a valid HA recovery record, or None only when no file exists."""
-    try:
-        raw = _HA_RECOVERY_STATE.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as e:
-        raise PveError(f"HA recovery state unreadable: {e}") from e
-    try:
-        record = json.loads(raw)
-        validate_recovery_record(record)
-    except (ValueError, RecursionError) as e:
-        raise PveError(f"HA recovery state invalid: {e}") from e
-    return record
-
-
-def _save_ha_recovery(expected: Optional[Dict[str, Any]], record: Dict[str, Any]) -> None:
-    """Compare and durably advance HA recovery state under the task-state lock.
-
-    The caller must persist an intent before its external action and verify the
-    outcome before advancing. The shared lock serializes cooperating recovery
-    and task journal writers, not external Proxmox or HA operations.
-    """
-    expected, record = copy.deepcopy(expected), copy.deepcopy(record)
-    try:
-        validate_recovery_successor(expected, record)
-    except (ValueError, RecursionError) as e:
-        raise PveError(f"HA recovery transition invalid: {e}") from e
-    fd = _lock_task_state()
-    try:
-        current = _load_ha_recovery()
-        if current != expected:
-            raise PveError("HA recovery state changed; refusing to overwrite it")
-        _write_json_durably(_HA_RECOVERY_STATE, record)
-    except OSError as e:
-        raise PveError(f"HA recovery state not saved: {e}") from e
-    finally:
-        os.close(fd)
-
-
-def _clear_ha_recovery(expected: Dict[str, Any]) -> None:
-    """Remove only the exact, completed recovery record and fsync its directory."""
-    expected = copy.deepcopy(expected)
-    try:
-        validate_recovery_record(expected)
-    except (ValueError, RecursionError) as e:
-        raise PveError(f"HA recovery state invalid: {e}") from e
-    if expected["phase"] != "complete":
-        raise PveError("refusing to clear an incomplete HA recovery")
-    fd = _lock_task_state()
-    try:
-        if _load_ha_recovery() != expected:
-            raise PveError("HA recovery state changed or is missing; not cleared")
-        try:
-            _HA_RECOVERY_STATE.unlink()
-            _fsync_dir(_HA_RECOVERY_STATE.parent)
-        except OSError as e:
-            raise PveError(f"HA recovery clear failed or is not durable: {e}") from e
-    finally:
-        os.close(fd)
-
-
-async def _ha_recovery_blocker() -> Optional[str]:
-    """Refuse unrelated maintenance while a recovery exists or cannot be read."""
-    try:
-        record = await asyncio.to_thread(_load_ha_recovery)
-    except (PveError, OSError) as e:
-        return f"HA recovery state is unreadable ({e}); operator reconciliation is required"
-    if record is not None:
-        return "HA recovery is unresolved; operator reconciliation is required"
-    return None
-
-
 def _with_intent(items: List[Dict[str, Any]], vmid: int, kind: str) -> List[Dict[str, Any]]:
     """``items`` plus a restart record for guest ``vmid``, saved to disk before the
     caller stops that guest. A guest already recorded is not duplicated and nothing
@@ -1822,28 +1598,11 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
         return {"status": "ERROR", "node": node, "draining": True,
                 "message": "maintenance drain is still running; it was asked to stop before its "
                            "next step. Let the running command finish, then run disable again."}
-    recovery_blocker = await _ha_recovery_blocker()
-    if recovery_blocker:
-        return {"status": "ERROR", "node": node, "message": recovery_blocker}
     if not _drain_active():
         records = await asyncio.to_thread(_load_shutdown)
         if any(record.get("ha_phase") == "stop_pending" for record in records):
             return {"status": "ERROR", "node": node,
                     "message": "HA shutdown outcome is unresolved; operator reconciliation required"}
-    if action in ("enable", "disable"):
-        # Fail closed before any ha-manager call, drain or guest restart: a saved task record
-        # (or an unreadable one) means an earlier maintenance task's outcome is not resolved.
-        # Only the guard is here; the journal is not yet tied to live task submission.
-        try:
-            task = await asyncio.to_thread(_load_task_intent)
-        except (PveError, OSError) as e:
-            return {"status": "ERROR", "node": node,
-                    "message": f"maintenance-task outcome is unresolved: the task journal is "
-                               f"unreadable ({e}); operator reconciliation is required"}
-        if task is not None:
-            return {"status": "ERROR", "node": node,
-                    "message": "maintenance-task outcome is unresolved: a saved task record is "
-                               "present on this host; operator reconciliation is required"}
     if action == "enable" and (failure or aborted):
         problem = f"maintenance drain failed: {failure}" if failure else "maintenance drain was aborted"
         return {"status": "ERROR", "node": node, "message": f"{problem}; disable to clear it first"}
@@ -2033,9 +1792,6 @@ async def set_ha_node_maintenance(node: Any, enable: Any) -> Dict[str, Any]:
             res["message"] = (f"{node}: maintenance mode disable requested; OS-update drain "
                               f"cancelled, {len(res.get('restarted') or [])} guest(s) restarted")
         return res
-    recovery_blocker = await _ha_recovery_blocker()
-    if recovery_blocker:
-        return {"status": "ERROR", "node": node, "message": recovery_blocker}
     # HA must be active, or ha-manager would queue a command nobody acts on (until
     # someone adds an HA resource, much later).
     if await ha_maintenance_nodes() is None:
@@ -2111,21 +1867,8 @@ async def _local_reboot_blocker() -> Optional[str]:
     """Why this host must not reboot now, or None when it may. Used only for a LOCAL target.
 
     The caller has already validated the topology with ``_cluster_view`` and chosen the local
-    branch, so this does not read the cluster again. A saved or unreadable maintenance-task
-    record (host-local journal) refuses, and so does any drain that is running, failed or was
-    aborted. The journal is host-local only, so it says nothing about a remote node."""
-    recovery_blocker = await _ha_recovery_blocker()
-    if recovery_blocker:
-        return recovery_blocker
-    # Read the journal off the event loop. Unreadable state refuses, and is never read as "no task".
-    try:
-        task = await asyncio.to_thread(_load_task_intent)
-    except (PveError, OSError) as e:
-        return ("maintenance-task outcome is unresolved: the task journal is unreadable "
-                f"({e}); operator reconciliation is required")
-    if task is not None:
-        return ("maintenance-task outcome is unresolved: a saved task record is present on this "
-                "host; operator reconciliation is required")
+    branch, so this does not read the cluster again. Any drain that is running, failed or was
+    aborted (including one that a disable has asked to stop) refuses the local reboot."""
     if _drain_active() or _drain_failure() or _drain_abort or _drain_was_aborted():
         return "a maintenance drain is running, failed or was aborted on this host"
     return None
@@ -2144,10 +1887,6 @@ async def reboot_ha_node(node: Any, reboot_local) -> Dict[str, Any]:
     # Validate the node.
     if not valid_node_name(node):
         return {"status": "ERROR", "message": "invalid node name"}
-    recovery_blocker = await _ha_recovery_blocker()
-    if recovery_blocker:
-        return {"status": "ERROR", "node": node,
-                "message": f"refusing to reboot: {recovery_blocker}"}
     members = await cluster_node_names()
     if members is None:
         return {"status": "ERROR", "node": node,

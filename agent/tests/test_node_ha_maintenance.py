@@ -57,30 +57,6 @@ def test_argv_is_a_list_with_the_node_as_one_argument():
     assert pve_cmds.ha_maintenance_argv("pve-2.lab", False)[3:] == ["disable", "pve-2.lab"]
 
 
-@pytest.mark.parametrize("contents", [
-    "{bad",
-    json.dumps({"version": 1, "node": "pve1",
-                "boot_id": "238fb6b5-4323-4afd-961a-7aa61d8e0237",
-                "new_boot_id": None, "phase": "preparing",
-                "resources": [{"sid": "vm:101", "original_state": None,
-                               "state_present": False, "digest": "abc", "phase": "planned"}]}),
-])
-def test_os_reboot_refuses_saved_or_corrupt_ha_recovery(monkeypatch, tmp_path, contents):
-    path = tmp_path / "recovery.json"
-    path.write_text(contents)
-    monkeypatch.setattr(pve_cmds, "_HA_RECOVERY_STATE", path)
-    calls = []
-
-    async def reboot():
-        """Record any unexpected reboot."""
-        calls.append("reboot")
-        return {"status": "SUCCESS"}
-
-    result = asyncio.run(agent.os_reboot_guarded(reboot))
-    assert result["status"] == "ERROR" and "HA recovery" in result["message"]
-    assert calls == []
-
-
 def test_invalid_node_names_are_rejected():
     for bad in ["", "-pve1", "pve1; reboot", "pve1 pve2", "a" * 64, "$(id)", None, 5, "pve_1", "pve1\n"]:
         assert not pve_cmds.valid_node_name(bad), bad
@@ -583,59 +559,8 @@ def test_single_node_with_a_cluster_entry_is_not_standalone(monkeypatch):
     assert reboots == []
 
 
-# ---- local OS_REBOOT is gated by the host-local maintenance-task journal (a guard only) ----
-
-JOURNAL_REFUSALS = {
-    "record present": {"upid": "UPID:pve1:0001:0002:0003:qmigrate:101:root@pam:", "vmid": 101},
-    "corrupt journal": pve_cmds.PveError("task intent is invalid: Expecting value"),
-    "unreadable journal": OSError("EIO"),
-}
-
-
-def _journal(monkeypatch, value):
-    """Stand in for the task-journal read: a record dict, None (absent), or an exception to raise."""
-    def _load():
-        if isinstance(value, BaseException):
-            raise value
-        return value
-    monkeypatch.setattr(pve_cmds, "_load_task_intent", _load)
-
-
-@pytest.mark.parametrize("label", sorted(JOURNAL_REFUSALS))
-def test_os_reboot_refused_before_any_topology_read_when_the_journal_blocks(monkeypatch, label):
-    calls = []
-    reboots, fake = _fake_local_reboot()
-    monkeypatch.setattr(pve_cmds, "_run", _fake_run(_reboot_outputs(), calls))
-    _journal(monkeypatch, JOURNAL_REFUSALS[label])
-    r = asyncio.run(agent.os_reboot_guarded(fake))
-    assert r["status"] == "ERROR" and "operator reconciliation" in r["message"], (label, r)
-    assert reboots == [] and calls == [], (label, calls)  # no topology read, no reboot
-
-
-def test_os_reboot_with_an_absent_journal_still_runs_the_topology_guard(monkeypatch):
-    _journal(monkeypatch, None)
-    calls = []
-    reboots, fake = _fake_local_reboot()
-    not_in_maint = {"manager_status": {
-        **MANAGER["manager_status"], "node_status": {"pve1": "online", "pve2": "online"}},
-        "lrm_status": {}}
-    monkeypatch.setattr(pve_cmds, "_run", _fake_run(_reboot_outputs(**{
-        "/cluster/ha/status/manager_status": (0, not_in_maint)}), calls))
-    r = asyncio.run(agent.os_reboot_guarded(fake))
-    assert r["status"] == "ERROR" and "not in HA maintenance" in r["message"], r
-    assert reboots == [] and calls, calls
-
-
-def test_os_reboot_unexpected_journal_error_propagates(monkeypatch):
-    _journal(monkeypatch, RuntimeError("bug"))
-    reboots, fake = _fake_local_reboot()
-    with pytest.raises(RuntimeError):
-        asyncio.run(agent.os_reboot_guarded(fake))
-    assert reboots == []
-
-
-# ---- PXMX_NODE_REBOOT (reboot_ha_node): a LOCAL target goes through the same journal and drain
-# guard; a remote target is unchanged (the journal is host-local, so it proves nothing about it) ----
+# ---- PXMX_NODE_REBOOT (reboot_ha_node): a LOCAL target goes through the drain guard; a remote
+# target is unchanged (the local drain says nothing about another node) ----
 
 DRAIN_STATES = ["active", "failed", "aborted", "was_aborted"]
 
@@ -662,12 +587,11 @@ async def _set_drain(kind):
     return None
 
 
-def _pxmx_reboot(monkeypatch, node, journal=None, drain=None, outputs=None):
-    """Run reboot_ha_node(node, fake) with a journal stand-in and a drain state. Returns
+def _pxmx_reboot(monkeypatch, node, drain=None, outputs=None):
+    """Run reboot_ha_node(node, fake) with a drain state. Returns
     (result, reboot calls, pvesh/command calls). The drain state is restored after each test."""
     monkeypatch.setattr(pve_cmds, "_drain_task", None)
     monkeypatch.setattr(pve_cmds, "_drain_abort", False)
-    _journal(monkeypatch, journal)
     calls = []
     reboots, fake = _fake_local_reboot()
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(outputs or _reboot_outputs(), calls))
@@ -688,13 +612,6 @@ def test_pxmx_local_reboot_clean_calls_reboot_local(monkeypatch):
     assert r["status"] == "SUCCESS" and r["node"] == "pve1", r
     assert reboots == [1]
     assert not any(a[:2] == ["pvesh", "create"] for a in calls)
-
-
-@pytest.mark.parametrize("label", sorted(JOURNAL_REFUSALS))
-def test_pxmx_local_reboot_refused_by_the_task_journal(monkeypatch, label):
-    r, reboots, calls = _pxmx_reboot(monkeypatch, "pve1", journal=JOURNAL_REFUSALS[label])
-    assert r["status"] == "ERROR" and "operator reconciliation" in r["message"], (label, r)
-    assert reboots == [] and not any(a[:2] == ["pvesh", "create"] for a in calls), (label, calls)
 
 
 @pytest.mark.parametrize("drain", DRAIN_STATES)
@@ -747,18 +664,18 @@ def test_pxmx_reboot_malformed_topology_cannot_fall_through_to_remote(monkeypatc
     r, reboots, calls = _pxmx_reboot(monkeypatch, target, outputs=outputs)
     assert r["status"] == "ERROR", (label, target, r)
     assert reboots == [] and not any(a[:2] == ["pvesh", "create"] for a in calls), (label, calls)
-@pytest.mark.parametrize("label", sorted(JOURNAL_REFUSALS))
-def test_pxmx_remote_reboot_ignores_the_local_journal(monkeypatch, label):
-    # Unchanged remote behaviour: the local journal does not gate another node's reboot.
+
+
+def test_pxmx_remote_reboot_succeeds_without_a_local_check(monkeypatch):
+    # Remote reboot is unchanged: a clean remote node goes through the Proxmox API.
     manager = json.loads(json.dumps(MANAGER))
     manager["manager_status"]["node_status"]["pve2"] = "maintenance"
     outputs = _reboot_outputs(**{"/cluster/ha/status/manager_status": (0, manager),
                                  "/nodes/pve2/qemu": (0, []), "/nodes/pve2/lxc": (0, [])})
-    r, reboots, calls = _pxmx_reboot(monkeypatch, "pve2", journal=JOURNAL_REFUSALS[label],
-                                     outputs=outputs)
-    assert r["status"] == "SUCCESS", (label, r)
+    r, reboots, calls = _pxmx_reboot(monkeypatch, "pve2", outputs=outputs)
+    assert r["status"] == "SUCCESS", r
     assert reboots == []
-    assert calls[-1] == ["pvesh", "create", "/nodes/pve2/status", "--command", "reboot"], (label, calls)
+    assert calls[-1] == ["pvesh", "create", "/nodes/pve2/status", "--command", "reboot"], calls
 
 
 def test_pxmx_remote_reboot_ignores_a_local_drain(monkeypatch):

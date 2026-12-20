@@ -493,21 +493,6 @@ async def os_reboot_guarded(reboot_local=None) -> Dict[str, Any]:
     ``reboot_local`` is the callback, called only once the guard allows it.
     Production leaves it None, which runs ``os_update.reboot_node``; tests inject
     a harmless fake so no real reboot can ever run."""
-    recovery_blocker = await pve_cmds._ha_recovery_blocker()
-    if recovery_blocker:
-        return {"status": "ERROR", "message": f"refusing to reboot: {recovery_blocker}"}
-    # Fail closed first: a saved (or unreadable) maintenance-task record means an earlier task's
-    # outcome is unresolved, so no reboot. Checked before the topology and the HA reboot path.
-    try:
-        task = await asyncio.to_thread(pve_cmds._load_task_intent)
-    except (pve_cmds.PveError, OSError) as e:
-        return {"status": "ERROR",
-                "message": f"refusing to reboot: maintenance-task outcome is unresolved: the task "
-                           f"journal is unreadable ({e}); operator reconciliation is required"}
-    if task is not None:
-        return {"status": "ERROR",
-                "message": "refusing to reboot: maintenance-task outcome is unresolved: a saved task "
-                           "record is present on this host; operator reconciliation is required"}
     if reboot_local is None:
         from . import os_update
 

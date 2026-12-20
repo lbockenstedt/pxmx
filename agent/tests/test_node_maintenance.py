@@ -101,13 +101,9 @@ def test_status_counts_running_ha_guests_even_when_ha_reports_inactive(
     async def guests(_node):
         return [f"{kind}:200"]
 
-    async def no_recovery():
-        return None
-
     monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
     monkeypatch.setattr(pve_cmds, "_ha_state", ha)
     monkeypatch.setattr(pve_cmds, "running_guests_strict", guests)
-    monkeypatch.setattr(pve_cmds, "_ha_recovery_blocker", no_recovery)
     result = asyncio.run(pve_cmds.node_maintenance("status"))
     assert result["ha_guests"] == ([f"{ha_kind}:200"] if active else [])
     assert result["local_guests"] == ([] if active else [f"{kind}:200"])
@@ -123,9 +119,6 @@ def test_status_reports_drain_failure_that_finishes_during_status_read(monkeypat
 
     async def guests(_node):
         return []
-
-    async def no_recovery():
-        return None
 
     async def scenario():
         release = asyncio.Event()
@@ -146,7 +139,6 @@ def test_status_reports_drain_failure_that_finishes_during_status_read(monkeypat
 
     monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
     monkeypatch.setattr(pve_cmds, "running_guests_strict", guests)
-    monkeypatch.setattr(pve_cmds, "_ha_recovery_blocker", no_recovery)
     result = asyncio.run(scenario())
     assert result["status"] == "ERROR"
     assert "drain failed" in result["message"]
@@ -724,7 +716,6 @@ def test_preflight_enable_checks_locks_during_drain(monkeypatch, tmp_path):
     monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
     monkeypatch.setattr(pve_cmds, "_check_preflight_lease", lambda: None)
     monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
-    monkeypatch.setattr(pve_cmds, "_load_task_intent", lambda: None)
     monkeypatch.setattr(pve_cmds, "_drain_task", None)
     monkeypatch.setattr(pve_cmds, "_drain_abort", False)
     calls = []
@@ -740,9 +731,6 @@ def test_preflight_enable_checks_locks_during_drain(monkeypatch, tmp_path):
 
     async def no_guests(*_args):
         return []
-
-    async def no_recovery():
-        return None
 
     async def drain(_node, _clustered, _managed, **kwargs):
         calls.append(kwargs)
@@ -760,7 +748,6 @@ def test_preflight_enable_checks_locks_during_drain(monkeypatch, tmp_path):
     monkeypatch.setattr(pve_cmds, "_ha_state", ha)
     monkeypatch.setattr(pve_cmds, "running_guests_strict", no_guests)
     monkeypatch.setattr(pve_cmds, "_running_guests", no_guests)
-    monkeypatch.setattr(pve_cmds, "_ha_recovery_blocker", no_recovery)
     monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, []))
     monkeypatch.setattr(pve_cmds, "_drain_node", drain)
     assert asyncio.run(scenario())["status"] == "SUCCESS"
