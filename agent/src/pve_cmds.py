@@ -1157,6 +1157,44 @@ async def _maintenance_blockers(node: str, *, local_only: bool = False) -> List[
     return [lock for lock in locks if lock] + [task for group in tasks for task in group]
 
 
+# HA service states that mean HA itself is moving a guest off its node.
+_HA_MIGRATING = frozenset({"migrate", "relocate"})
+# HA service-id prefix for each guest kind, so a "ct:" entry never matches a qemu lock.
+_HA_KIND_PREFIX = {"qemu": "vm", "lxc": "ct"}
+
+
+async def _drain_blockers(node: str, target: int) -> List[Dict[str, Any]]:
+    """Blockers that stop a maintenance drain on ``node`` before it acts on guest ``target``:
+    ``_maintenance_blockers`` minus the ``migrate`` lock HA sets while it moves a guest off
+    this node.
+
+    Any blocker on ``target`` itself is always kept: the drain is about to shut down or
+    migrate that guest, so its own lock, even a ``migrate`` lock, must never be ignored.
+    Any other lock is dropped only when all of these hold: it is a VM or CT lock owned by
+    ``node``, the lock is exactly ``migrate``, and fresh strict HA status lists that same
+    guest on ``node`` in state ``migrate`` or ``relocate``. Every other lock, every task,
+    and any HA read error (which raises, so the drain fails closed) still blocks. HA status
+    is read only when a migrate lock needs proof, and at most once per call."""
+    ha = None  # fresh HA manager status, read lazily
+    kept = []
+    for item in await _maintenance_blockers(node):
+        if item.get("vmid") == target:
+            kept.append(item)  # never exempt the guest the drain is about to act on
+            continue
+        prefix = _HA_KIND_PREFIX.get(item.get("kind"))
+        if (item["type"] == "lock" and item["lock"] == "migrate" and item["node"] == node
+                and prefix is not None):
+            if ha is None:
+                ha = (await _ha_state(node))[0]
+            service = ha["service_status"].get(f"{prefix}:{item['vmid']}")
+            # Keep the lock unless HA says this same guest is moving away from this node.
+            if (isinstance(service, dict) and service.get("node") == node
+                    and service.get("state") in _HA_MIGRATING):
+                continue
+        kept.append(item)
+    return kept
+
+
 async def _unlock_maintenance_vms(node: str, expired: List[Dict[str, Any]], *,
                                   check=None) -> None:
     """Unlock expired local QEMU locks after rechecking the VM and lock."""
@@ -1322,7 +1360,7 @@ async def _drain_ha_pci(node: str, managed: Set[int], *, check_locks: bool = Fal
             raise PveError(f"cannot read the live config of qemu {vmid}; drain stopped")
         if not _has_pci_passthrough(text):
             continue
-        if check_locks and await _maintenance_blockers(node):
+        if check_locks and await _drain_blockers(node, vmid):
             raise PveError("maintenance blockers appeared during drain; restart preflight")
         deadline = time.monotonic() + 180
         while True:
@@ -1394,7 +1432,7 @@ async def _drain_node(node: str, clustered: bool, skip: Set[int], *,
     for i, (vmid, kind) in enumerate(await _running_guests(node, skip)):
         _check_abort()  # disable asked the drain to stop: start nothing more
         tool = "qm" if kind == "qemu" else "pct"
-        if check_locks and await _maintenance_blockers(node):
+        if check_locks and await _drain_blockers(node, vmid):
             raise PveError("maintenance blockers appeared during drain; restart preflight")
         # Classify a qemu guest from its live config before touching it. A missing
         # or empty config is unreadable, not "no PCI": the drain stops, and the

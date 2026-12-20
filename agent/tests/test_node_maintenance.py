@@ -754,6 +754,151 @@ def test_preflight_enable_checks_locks_during_drain(monkeypatch, tmp_path):
     assert calls == [{"check_locks": True, "require_maintenance": True}]
 
 
+def _lock(vmid, lock="migrate", kind="qemu", node="pve1"):
+    """A maintenance blocker for one VM lock."""
+    return {"type": "lock", "node": node, "kind": kind, "vmid": vmid, "lock": lock}
+
+
+def _ha_at(node, state, vmid=202):
+    """HA services: the PCI HA guest 200 stays ``started`` on pve1, and guest ``vm:<vmid>``
+    (202 by default, the HA guest HA moves) is on ``node`` in ``state``."""
+    return {"vm:200": {"node": "pve1", "state": "started"},
+            f"vm:{vmid}": {"node": node, "state": state}}
+
+
+# Maintenance-drain lock cases: (blockers, HA services, expected). "allowed" means the
+# drain may act on its target (PCI 200 or non-HA 201); any other value is a regex the
+# PveError must match (blocked or refused). HA-moved guest 202 is never the drain target.
+_BLOCKED = "restart preflight"
+_DRAIN_LOCK_CASES = {
+    "ha_local_migrate": ([_lock(202)], _ha_at("pve1", "migrate"), "allowed"),
+    "ha_local_relocate": ([_lock(202)], _ha_at("pve1", "relocate"), "allowed"),
+    "non_ha_migrate": ([_lock(201)], _ha_at("pve1", "migrate"), _BLOCKED),
+    "ha_peer_migrate": ([_lock(202)], _ha_at("pve2", "migrate"), _BLOCKED),
+    "ha_started_not_migrating": ([_lock(202)], _ha_at("pve1", "started"), _BLOCKED),
+    "ha_malformed_state": ([_lock(202)], _ha_at("pve1", "bogus"), "unknown state"),
+    "ha_malformed_service_id": ([_lock(202)], {**_ha_at("pve1", "migrate"), "bogus": {}},
+                                "malformed"),
+    "backup_lock": ([_lock(202, "backup")], _ha_at("pve1", "migrate"), _BLOCKED),
+    "snapshot_lock": ([_lock(202, "snapshot")], _ha_at("pve1", "migrate"), _BLOCKED),
+    "lxc_lock_for_vm_service": ([_lock(202, kind="lxc")], _ha_at("pve1", "migrate"), _BLOCKED),
+    "lock_owned_by_peer": ([_lock(202, node="pve2")], _ha_at("pve1", "migrate"), _BLOCKED),
+    "active_backup_task": ([{"type": "task", "node": "pve1", "task": "vzdump"}],
+                           _ha_at("pve1", "migrate"), _BLOCKED),
+}
+
+
+def _drain_guard_run(calls, services):
+    """Fake ``_run`` for a draining host: PCI HA guest 200, non-HA guest 201 and HA guest 202,
+    all running, and peer pve2 online. HA reports ``services`` until a ``qm shutdown`` runs,
+    then every service reads ``stopped``, as the real ha-manager does after a graceful shutdown."""
+    async def _run(argv, **_kw):
+        calls.append(argv)
+        if argv[0] != "pvesh":
+            return 0, b"", b""
+        if argv[2] == "/cluster/ha/status/manager_status":
+            done = any(c[:2] == ["qm", "shutdown"] for c in calls)
+            svc = {sid: ({**sv, "state": "stopped"} if done else sv) for sid, sv in services.items()}
+            out = {"manager_status": {"node_status": {"pve1": "maintenance", "pve2": "online"},
+                                      "service_status": svc}}
+        else:
+            out = {"/cluster/status": CLUSTER,
+                   "/nodes/pve1/qemu": [{"vmid": 200, "status": "running"},
+                                        {"vmid": 201, "status": "running"},
+                                        {"vmid": 202, "status": "running"}],
+                   "/nodes/pve1/lxc": []}.get(argv[2], [])
+        return 0, json.dumps(out).encode(), b""
+    return _run
+
+
+@pytest.mark.parametrize("case", sorted(_DRAIN_LOCK_CASES))
+@pytest.mark.parametrize("site", ["ha_pci", "node_loop"])
+def test_maintenance_drain_lock_filter_at_both_sites(monkeypatch, tmp_path, site, case):
+    """Only an HA-driven migrate lock is ignored. Other locks, tasks and HA states block, and
+    a malformed HA status fails closed, all before any guest is shut down or migrated.
+    ``ha_pci`` checks inside _drain_ha_pci (guest 200 is a PCI HA guest); ``node_loop``
+    checks inside the _drain_node loop (guest 200 is HA and non-PCI, guest 201 is not HA)."""
+    blockers, services, expect = _DRAIN_LOCK_CASES[case]
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    confs = {200: "memory: 2048\nhostpci0: 0000:03:00.0\n" if site == "ha_pci"
+             else "memory: 2048\n", 201: "memory: 2048\n", 202: "memory: 2048\n"}
+    calls = []
+
+    async def maintenance_blockers(_node):
+        return blockers
+
+    async def vm_text(vmid, _kind):
+        return confs[vmid]
+
+    async def guest_state(_vmid, _kind):
+        return "stopped"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", maintenance_blockers)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_guest_state", guest_state)
+    monkeypatch.setattr(pve_cmds, "_run", _drain_guard_run(calls, services))
+    if site == "ha_pci":
+        drain = pve_cmds._drain_ha_pci("pve1", {200, 202}, check_locks=True)
+    else:
+        drain = pve_cmds._drain_node("pve1", True, {200, 202}, check_locks=True)
+
+    if expect == "allowed":
+        asyncio.run(drain)
+        if site == "ha_pci":
+            assert ["qm", "shutdown", "200"] in calls
+        else:
+            assert ["qm", "migrate", "201", "pve2", "--online"] in calls
+    else:
+        with pytest.raises(pve_cmds.PveError, match=expect):
+            asyncio.run(drain)
+        assert not [c for c in calls if c[0] in ("qm", "pct")]
+        assert pve_cmds._load_shutdown() == []
+
+
+def test_maintenance_blockers_still_report_the_ha_migrate_lock(monkeypatch):
+    """The strict preflight view keeps reporting the HA migrate lock; only the drain ignores it."""
+    async def cluster(_node):
+        return "pve1", True, ["pve2"]
+
+    async def get(path):
+        if path == "/cluster/resources":
+            return [{"type": "qemu", "vmid": 200, "node": "pve1"}]
+        return {"lock": "migrate"}
+
+    monkeypatch.setattr(pve_cmds, "_cluster_view", cluster)
+    monkeypatch.setattr(pve_cmds, "_pvesh_json", get)
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run(
+        {"/nodes/pve1/tasks": (0, "[]"), "/nodes/pve2/tasks": (0, "[]")}, []))
+    assert asyncio.run(pve_cmds._maintenance_blockers("pve1")) == [_lock(200)]
+
+
+def test_ha_pci_target_own_migrate_lock_blocks_shutdown(monkeypatch, tmp_path):
+    """The PCI HA guest's own migrate or relocate lock is never ignored: the drain is about
+    to shut that guest down, so it refuses before any guest action, even though HA says it
+    is moving."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    calls = []
+
+    async def maintenance_blockers(_node):
+        return [_lock(200)]
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\nhostpci0: 0000:03:00.0\n"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", maintenance_blockers)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    for state in ("migrate", "relocate"):
+        calls.clear()
+        services = {"vm:200": {"node": "pve1", "state": state}}
+        monkeypatch.setattr(pve_cmds, "_run", _drain_guard_run(calls, services))
+        with pytest.raises(pve_cmds.PveError, match=_BLOCKED):
+            asyncio.run(pve_cmds._drain_ha_pci("pve1", {200, 202}, check_locks=True))
+        assert not [c for c in calls if c[0] in ("qm", "pct")]
+        assert pve_cmds._load_shutdown() == []
+
+
 def test_unresolved_ha_shutdown_is_not_restarted(monkeypatch, tmp_path):
     """An uncertain HA shutdown remains recorded rather than being restarted."""
     monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
