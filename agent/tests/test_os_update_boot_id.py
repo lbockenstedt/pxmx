@@ -1,0 +1,208 @@
+"""OS_UPDATE_CHECK replies carry the kernel boot ID and advertise `reboot-boot-id`, so the hub
+can confirm a reboot really happened. The helper is driven with fake check/boot-ID/cluster
+callables: no real update check, no /proc read, no reboot."""
+import asyncio
+import importlib.util
+import os
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("LM_DEP_GUARD_DISABLE", "1")
+SRC = Path(__file__).resolve().parent.parent / "src"
+_pkg = types.ModuleType("pxmx_agent_src_bi")
+_pkg.__path__ = [str(SRC)]
+sys.modules["pxmx_agent_src_bi"] = _pkg
+_spec = importlib.util.spec_from_file_location(
+    "pxmx_agent_src_bi.agent", SRC / "agent.py", submodule_search_locations=[str(SRC)])
+agent = importlib.util.module_from_spec(_spec)
+sys.modules["pxmx_agent_src_bi.agent"] = agent
+_spec.loader.exec_module(agent)
+
+BOOT = "3f9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f42"
+
+
+def _check(features=None, updates=None):
+    """A fake os_update.check_updates that records its refresh argument."""
+    seen = []
+
+    def _f(refresh):
+        seen.append(refresh)
+        out = {"status": "SUCCESS", "updates": list(updates or [])}
+        if features is not None:
+            out["features"] = list(features)
+        return out
+    return _f, seen
+
+
+def _no_cluster():
+    async def _f():
+        return {}
+    return _f
+
+
+def _reply(check, boot, cluster=None, refresh=True):
+    """Run the real helper with the given fakes and return its reply."""
+    return asyncio.run(agent.os_update_check_reply(
+        refresh, check_updates=check, read_boot_id=boot,
+        cluster_info=cluster or _no_cluster()))
+
+
+def test_valid_boot_id_is_reported_and_feature_advertised():
+    check, seen = _check(updates=[{"name": "pve-kernel"}])
+    r = _reply(check, lambda: BOOT + "\n")
+    assert r["boot_id"] == BOOT, r
+    assert "reboot-boot-id" in r["features"] and "maintenance" in r["features"], r
+    assert r["updates"] == [{"name": "pve-kernel"}] and r["status"] == "SUCCESS"
+    assert seen == [True]
+
+
+def test_refresh_argument_is_passed_through():
+    check, seen = _check()
+    _reply(check, lambda: BOOT, refresh=False)
+    assert seen == [False]
+
+
+def test_empty_read_reports_empty_boot_id_and_still_advertises_the_feature():
+    check, _ = _check()
+    r = _reply(check, lambda: "")
+    assert r["boot_id"] == "", r
+    assert "reboot-boot-id" in r["features"], r
+
+
+def test_whitespace_only_read_is_empty_not_a_boot_id():
+    check, _ = _check()
+    r = _reply(check, lambda: "  \n")
+    assert r["boot_id"] == "" and "reboot-boot-id" in r["features"], r
+
+
+def test_failing_read_reports_empty_and_never_raises():
+    def _boom():
+        raise OSError("no /proc")
+    check, _ = _check()
+    r = _reply(check, _boom)
+    assert r["boot_id"] == "" and "reboot-boot-id" in r["features"], r
+    assert r["status"] == "SUCCESS", r
+
+
+def test_non_string_read_is_reported_as_empty():
+    check, _ = _check()
+    for value in (None, 0, b"abc", ["x"]):
+        r = _reply(check, lambda v=value: v)
+        assert r["boot_id"] == "", (value, r)
+
+
+def test_existing_features_are_kept_and_not_duplicated_by_the_helper():
+    check, _ = _check(features=["usb-check"])
+    r = _reply(check, lambda: BOOT)
+    assert r["features"] == ["usb-check", "maintenance", "reboot-boot-id"], r
+
+
+def test_missing_feature_list_still_gets_the_maintenance_and_boot_id_features():
+    check, _ = _check(features=None)
+    r = _reply(check, lambda: BOOT)
+    assert r["features"] == ["maintenance", "reboot-boot-id"], r
+
+
+def test_cluster_info_is_added_only_when_present():
+    async def _cluster():
+        return {"name": "lab", "node": "pve1", "nodes": 2}
+    check, _ = _check()
+    assert _reply(check, lambda: BOOT, cluster=_cluster)["pve_cluster"] == {
+        "name": "lab", "node": "pve1", "nodes": 2}
+    assert "pve_cluster" not in _reply(check, lambda: BOOT)
+
+
+def test_the_helper_makes_no_real_os_call_beyond_the_injected_ones():
+    # Only the three injected callables run; the reply is built from their results alone.
+    calls = []
+
+    def _check_fake(refresh):
+        calls.append("check")
+        return {"status": "SUCCESS", "updates": []}
+
+    def _boot_fake():
+        calls.append("boot")
+        return BOOT
+
+    async def _cluster_fake():
+        calls.append("cluster")
+        return {}
+    r = asyncio.run(agent.os_update_check_reply(
+        True, check_updates=_check_fake, read_boot_id=_boot_fake, cluster_info=_cluster_fake))
+    assert calls == ["check", "cluster", "boot"] and r["boot_id"] == BOOT
+
+
+def test_unreadable_boot_id_logs_a_warning(caplog):
+    def _no_proc():
+        raise OSError("no /proc")
+    check, _ = _check()
+    with caplog.at_level("WARNING", logger="PxmxAgent"):
+        r = _reply(check, _no_proc)
+    assert r["boot_id"] == ""
+    assert any("unreadable" in rec.getMessage() and rec.levelname == "WARNING"
+               for rec in caplog.records), caplog.records
+
+
+def test_empty_or_malformed_boot_id_logs_a_warning(caplog):
+    check, _ = _check()
+    for value in ("", "not a uuid!!", 42):
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="PxmxAgent"):
+            r = _reply(check, lambda v=value: v)
+        assert r["boot_id"] == "", (value, r)
+        assert any("empty or malformed" in rec.getMessage() for rec in caplog.records), value
+
+
+def test_valid_boot_id_logs_no_warning(caplog):
+    check, _ = _check()
+    with caplog.at_level("WARNING", logger="PxmxAgent"):
+        _reply(check, lambda: BOOT)
+    assert not [rec for rec in caplog.records if "boot id" in rec.getMessage()], caplog.records
+
+
+def test_unexpected_read_error_propagates_instead_of_being_hidden():
+    def _bug():
+        raise RuntimeError("unexpected")
+    check, _ = _check()
+    with pytest.raises(RuntimeError, match="unexpected"):
+        _reply(check, _bug)
+
+
+def test_repeated_features_are_deduplicated_and_existing_order_kept():
+    # check_updates already supplies maintenance and reboot-boot-id, plus a repeat of its own.
+    check, _ = _check(features=["maintenance", "usb-check", "reboot-boot-id", "usb-check"])
+    r = _reply(check, lambda: BOOT)
+    assert r["features"] == ["maintenance", "usb-check", "reboot-boot-id"], r
+
+
+MALFORMED_BOOT_IDS = [
+    "--------",                                     # all dashes
+    "3f9c2b1e",                                     # short hex (8 digits)
+    "3f9c2b1e-0a7d-4c55",                           # truncated UUID
+    "3f9c2b1e0a7d4c559e216b8d7a0c1f42",             # 32 hex, no hyphens
+    "{3f9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f42}",       # braces
+    "urn:uuid:3f9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f42",  # urn prefix
+    "3f9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f4",          # last group one digit short
+    "3f9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f42-extra",   # trailing group
+    "zzzzzzzz-0a7d-4c55-9e21-6b8d7a0c1f42",         # non-hex digits
+    "3f9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f4 2",        # embedded space
+]
+
+
+def test_malformed_boot_ids_are_reported_empty_with_a_warning(caplog):
+    check, _ = _check()
+    for value in MALFORMED_BOOT_IDS:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="PxmxAgent"):
+            r = _reply(check, lambda v=value: v)
+        assert r["boot_id"] == "", (value, r)
+        assert any("empty or malformed" in rec.getMessage() for rec in caplog.records), value
+
+
+def test_uppercase_uuid_is_accepted_and_reported_in_canonical_lowercase():
+    check, _ = _check()
+    r = _reply(check, lambda: BOOT.upper() + "\n")
+    assert r["boot_id"] == BOOT, r

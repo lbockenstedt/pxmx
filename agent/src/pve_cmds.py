@@ -14,15 +14,21 @@ unfiltered ``qm list | awk 'NR>1{print $1}'``.
 
 # Standard library: async subprocesses, JSON, logging, regex and timing.
 import asyncio
+import copy
+import fcntl
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Guard helpers that keep mutations limited to sim VMs.
 from .cs_guard import GuardError, assert_sim_vm, is_sim_vm
+from .ha_recovery import validate_recovery_record, validate_recovery_successor
+from .maintenance_tasks import validate_intent_record
 
 # Shared agent logger.
 logger = logging.getLogger("PxmxAgent")
@@ -288,6 +294,16 @@ async def _vm_config_text(vid: int, kind: str) -> Optional[str]:
         rc, out, _ = await _run(["pct" if kind == "lxc" else "qm", "config", str(vid)],
                                 check=False, timeout=15)
         return out.decode(errors="replace") if rc == 0 else None
+
+
+def _has_raw_pci_passthrough(text: str) -> bool:
+    """True when the LIVE section of a VM config has a host-bound ``hostpciN:`` line
+    (a raw PCI address). Snapshot and pending sections are cut first (see
+    ``_live_config_text``), so a device only there does not count. A
+    ``mapping=`` entry does not count either: a mapped device may live-migrate,
+    so the caller still tries it. An empty ``hostpciN:`` value counts as raw,
+    the conservative choice."""
+    return re.search(r"(?mi)^hostpci\d+:(?!\s*mapping=)", _live_config_text(text)) is not None
 
 
 async def pci_passthrough_vidpids(vmid: Any, kind: Optional[str] = None) -> Set[str]:
@@ -818,55 +834,471 @@ async def cluster_info() -> Dict[str, Any]:
 _MAINT_STATE = Path("/var/lib/lm/pve_maintenance.json")
 _SHUTDOWN_TIMEOUT_S = 120
 _drain_task: Optional["asyncio.Task"] = None
+# Set by disable while a drain is active; the drain checks it before each new
+# operation and stops. Reset whenever a new drain starts or a disable completes.
+_drain_abort = False
+
+
+def _valid_record(rec: Any) -> bool:
+    """True for a restart record: ``{"vmid": <int>, "kind": "qemu"|"lxc"}``."""
+    return (isinstance(rec, dict) and isinstance(rec.get("vmid"), int)
+            and not isinstance(rec.get("vmid"), bool)
+            and rec.get("kind") in ("qemu", "lxc"))
 
 
 def _load_shutdown() -> List[Dict[str, Any]]:
+    """Guests in the durable maintenance state, in stored order. ``[]`` only when
+    the file does not exist. An unreadable, invalid or wrong-shaped file raises
+    PveError, so its records are never read as "nothing to restart"."""
     try:
-        return list(json.loads(_MAINT_STATE.read_text()).get("shutdown") or [])
-    except Exception:  # noqa: BLE001
+        raw = _MAINT_STATE.read_text()
+    except FileNotFoundError:
         return []
+    except OSError as e:
+        raise PveError(f"maintenance state unreadable: {e}") from e
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        raise PveError(f"maintenance state is not valid JSON: {e}") from e
+    items = data.get("shutdown") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not all(_valid_record(g) for g in items):
+        raise PveError("maintenance state has an unexpected shape")
+    return items
+
+
+def _fsync_dir(path: Path) -> None:
+    """fsync a directory, so a rename or unlink inside it survives a crash."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _ensure_durable_dirs(path: Path) -> None:
+    """Create ``path`` and any missing parents, then sync every directory that holds a component.
+
+    Creation tolerates concurrent creators: a directory that appears between our
+    check and our ``mkdir`` is accepted. After creation, each directory that
+    holds a component of ``path`` is fsynced, from the filesystem root toward
+    the target, whether or not that component looked pre-existing. Existence is
+    not proof of durability: another process may have created a directory and
+    crashed before syncing its entry. These extra syncs are conservative and
+    cheap for this infrequent journal path. An fsync failure raises OSError; a
+    component that is not a directory raises NotADirectoryError.
+    """
+    path = Path(os.path.abspath(path))
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory)
+        except FileExistsError:
+            pass  # created by a concurrent writer between our check and mkdir
+    if not path.is_dir():
+        raise NotADirectoryError(f"{path} exists and is not a directory")
+    for holder in reversed(path.parents):  # root first; each holds a component of path
+        _fsync_dir(holder)
+
+
+def _write_json_durably(path: Path, obj: Any) -> None:
+    """Replace ``path`` with ``obj`` as JSON, durably.
+
+    The data goes to a unique temp file in the same directory, which is fsynced
+    and then renamed over ``path``; the directory is fsynced after the rename.
+    Missing parent directories are created through _ensure_durable_dirs.
+
+    A failure before the rename removes the temp file this call created and the
+    OSError propagates, so ``path`` keeps its previous contents. A failure at the
+    directory fsync comes after the rename: the NEW contents may already be
+    visible even though an OSError propagates, so the caller must treat the
+    outcome as unknown. If removing the temp file also fails, that is logged as a
+    warning and the original error still propagates.
+    """
+    parent = path.parent
+    _ensure_durable_dirs(parent)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=path.name + ".", suffix=".tmp")
+    replaced = False
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(obj))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp)  # our own temp file only
+            except OSError as e:
+                logger.warning("could not remove temp file %s: %s", tmp, e)
+    _fsync_dir(parent)
 
 
 def _save_shutdown(items: List[Dict[str, Any]]) -> None:
+    """Durably replace the maintenance state with ``items``, or remove the file
+    when ``items`` is empty. Writes go through _write_json_durably. Any failure
+    raises PveError."""
     try:
         if items:
-            _MAINT_STATE.parent.mkdir(parents=True, exist_ok=True)
-            _MAINT_STATE.write_text(json.dumps({"shutdown": items}))
-        else:
-            _MAINT_STATE.unlink(missing_ok=True)
+            _write_json_durably(_MAINT_STATE, {"shutdown": items})
+            return
+        try:
+            _MAINT_STATE.unlink()
+        except FileNotFoundError:
+            return  # nothing was recorded, so there is nothing to make durable
+        _fsync_dir(_MAINT_STATE.parent)
     except OSError as e:
-        logger.warning("maintenance state not saved: %s", e)
+        raise PveError(f"maintenance state not saved: {e}") from e
+
+
+# --- durable single-host task-intent store (not wired to live guest actions yet) ---
+# One host-local record for one Proxmox maintenance task (see maintenance_tasks).
+# Host-local only: it does not exclude HA, other cluster nodes or external operators.
+# Callers run these synchronous helpers with asyncio.to_thread.
+_TASK_STATE = Path("/var/lib/lm/pve_maintenance_task.json")
+# Persistent lock file, never deleted. An flock on it serializes check and write.
+_TASK_LOCK = Path("/var/lib/lm/pve_maintenance_task.lock")
+
+
+def _load_task_intent() -> Optional[Dict[str, Any]]:
+    """The saved task intent, or None only when the state file does not exist.
+
+    Corrupt JSON, a wrong type or schema, or an unreadable file raise PveError,
+    so a damaged record is never read as "no task". Reads take no lock: writes
+    are atomic renames, so a reader sees the old record or the new one.
+    """
+    try:
+        raw = _TASK_STATE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as e:
+        raise PveError(f"task intent unreadable: {e}") from e
+    try:
+        data = json.loads(raw)
+        validate_intent_record(data)
+    except (ValueError, RecursionError) as e:
+        raise PveError(f"task intent is invalid: {e}") from e
+    return data
+
+
+def _lock_task_state() -> int:
+    """Take a nonblocking exclusive flock on the task lock file and return its fd.
+
+    Closing the fd releases the lock. A lock held by another writer raises
+    PveError at once rather than waiting.
+    """
+    try:
+        _ensure_durable_dirs(_TASK_LOCK.parent)
+        fd = os.open(_TASK_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise PveError(f"task lock unavailable: {e}") from e
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        raise PveError("task state is locked by another writer") from e
+    return fd
+
+
+def _check_task_transition(existing: Optional[Dict[str, Any]], record: Dict[str, Any]) -> None:
+    """Raise PveError unless ``record`` may be written over ``existing``.
+
+    Allowed: the first intent (no record yet, upid None), and exactly one update
+    from upid None to a valid UPID for the same immutable identity. Everything
+    else is refused: a second intent, a duplicate, another task, a UPID with no
+    intent, and any replacement of a UPID that is already saved.
+    """
+    if existing is None:
+        if record["upid"] is not None:
+            raise PveError("task UPID recorded without a saved intent")
+        return
+    if existing["upid"] is not None:
+        raise PveError("a task record already exists; its UPID is never replaced")
+    if record["upid"] is None:
+        raise PveError("a task record already exists; refusing a duplicate intent")
+    same = {k: v for k, v in existing.items() if k != "upid"} == \
+        {k: v for k, v in record.items() if k != "upid"}
+    if not same:
+        raise PveError("a different task record already exists; refusing to overwrite it")
+
+
+def _save_task_intent(record: Dict[str, Any]) -> None:
+    """Durably save one task intent, or add its UPID once.
+
+    Refused with PveError and nothing written when the record is invalid, the
+    state is corrupt or unreadable, the lock is held, or the transition is not
+    allowed (see _check_task_transition). The check and the write run under the
+    flock. A failure during the write leaves the previous record in place. An
+    OSError after the rename (the directory fsync) is still reported as
+    PveError, although the new record may already be visible.
+    """
+    try:
+        validate_intent_record(record)
+    except ValueError as e:
+        raise PveError(f"task intent is invalid: {e}") from e
+    fd = _lock_task_state()
+    try:
+        existing = _load_task_intent()  # corrupt or unreadable state refuses the write
+        _check_task_transition(existing, record)
+        _write_json_durably(_TASK_STATE, record)
+    except OSError as e:
+        raise PveError(f"task intent not saved: {e}") from e
+    finally:
+        os.close(fd)  # closing the fd releases the flock
+
+
+def _clear_task_intent(expected: Dict[str, Any]) -> None:
+    """Remove the saved task intent, but only if it is exactly ``expected``.
+
+    This clears the host-local record; it does NOT infer that the task finished.
+    The caller must first have established that the Proxmox task stopped and
+    that every guest and HA postcondition holds, and must serialize the
+    operation (no concurrent submit for the same guest). Calling this too early
+    drops the only record that says a task may still be running.
+
+    ``expected`` must be a valid intent record with a UPID; an intent with no
+    UPID is never cleared, because the task may or may not have started. The
+    check and the unlink run under the nonblocking flock, and the lock is always
+    released. Any refusal raises PveError and leaves the journal untouched:
+    invalid or missing ``expected``, no UPID, missing, corrupt or unreadable
+    state, a changed record, lock contention, or an unlink failure.
+
+    A failure of the directory fsync after the unlink is reported as PveError
+    with the outcome stated as uncertain: the record is already gone, but the
+    removal may not yet be durable across a power loss.
+    """
+    try:
+        validate_intent_record(expected)
+    except ValueError as e:
+        raise PveError(f"task intent is invalid: {e}") from e
+    if expected["upid"] is None:
+        raise PveError("refusing to clear a task intent with no UPID")
+    fd = _lock_task_state()
+    try:
+        existing = _load_task_intent()  # missing, corrupt or unreadable state refuses the clear
+        if existing is None:
+            raise PveError("no task intent to clear (missing or already cleared)")
+        if existing != expected:
+            raise PveError("task intent changed; refusing to clear a record that is not expected")
+        try:
+            _TASK_STATE.unlink()  # only this exact file; the lock is held
+        except FileNotFoundError as e:
+            raise PveError("task intent already cleared") from e
+        except OSError as e:
+            raise PveError(f"task intent not cleared: {e}") from e
+        try:
+            _fsync_dir(_TASK_STATE.parent)
+        except OSError as e:
+            raise PveError(f"task intent removed but directory fsync failed; "
+                           f"durability of the clear is uncertain: {e}") from e
+    finally:
+        os.close(fd)  # closing the fd releases the flock
+
+
+_HA_RECOVERY_STATE = Path("/var/lib/lm/pve_ha_recovery.json")
+
+
+def _load_ha_recovery() -> Optional[Dict[str, Any]]:
+    """Load a valid HA recovery record, or None only when no file exists."""
+    try:
+        raw = _HA_RECOVERY_STATE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as e:
+        raise PveError(f"HA recovery state unreadable: {e}") from e
+    try:
+        record = json.loads(raw)
+        validate_recovery_record(record)
+    except (ValueError, RecursionError) as e:
+        raise PveError(f"HA recovery state invalid: {e}") from e
+    return record
+
+
+def _save_ha_recovery(expected: Optional[Dict[str, Any]], record: Dict[str, Any]) -> None:
+    """Compare and durably advance HA recovery state under the task-state lock.
+
+    The caller must persist an intent before its external action and verify the
+    outcome before advancing. The shared lock serializes cooperating recovery
+    and task journal writers, not external Proxmox or HA operations.
+    """
+    expected, record = copy.deepcopy(expected), copy.deepcopy(record)
+    try:
+        validate_recovery_successor(expected, record)
+    except (ValueError, RecursionError) as e:
+        raise PveError(f"HA recovery transition invalid: {e}") from e
+    fd = _lock_task_state()
+    try:
+        current = _load_ha_recovery()
+        if current != expected:
+            raise PveError("HA recovery state changed; refusing to overwrite it")
+        _write_json_durably(_HA_RECOVERY_STATE, record)
+    except OSError as e:
+        raise PveError(f"HA recovery state not saved: {e}") from e
+    finally:
+        os.close(fd)
+
+
+def _clear_ha_recovery(expected: Dict[str, Any]) -> None:
+    """Remove only the exact, completed recovery record and fsync its directory."""
+    expected = copy.deepcopy(expected)
+    try:
+        validate_recovery_record(expected)
+    except (ValueError, RecursionError) as e:
+        raise PveError(f"HA recovery state invalid: {e}") from e
+    if expected["phase"] != "complete":
+        raise PveError("refusing to clear an incomplete HA recovery")
+    fd = _lock_task_state()
+    try:
+        if _load_ha_recovery() != expected:
+            raise PveError("HA recovery state changed or is missing; not cleared")
+        try:
+            _HA_RECOVERY_STATE.unlink()
+            _fsync_dir(_HA_RECOVERY_STATE.parent)
+        except OSError as e:
+            raise PveError(f"HA recovery clear failed or is not durable: {e}") from e
+    finally:
+        os.close(fd)
+
+
+async def _ha_recovery_blocker() -> Optional[str]:
+    """Refuse unrelated maintenance while a recovery exists or cannot be read."""
+    try:
+        record = await asyncio.to_thread(_load_ha_recovery)
+    except (PveError, OSError) as e:
+        return f"HA recovery state is unreadable ({e}); operator reconciliation is required"
+    if record is not None:
+        return "HA recovery is unresolved; operator reconciliation is required"
+    return None
+
+
+def _with_intent(items: List[Dict[str, Any]], vmid: int, kind: str) -> List[Dict[str, Any]]:
+    """``items`` plus a restart record for guest ``vmid``, saved to disk before the
+    caller stops that guest. A guest already recorded is not duplicated and nothing
+    is written. Raises PveError when the state cannot be saved, so the guest must
+    then keep running."""
+    if any(int(g["vmid"]) == vmid for g in items):
+        return items
+    new = items + [{"vmid": vmid, "kind": kind}]
+    _save_shutdown(new)
+    return new
+
+
+# HA service states the ha-manager reports. Any other value is malformed, so it is
+# refused rather than guessed at.
+_HA_SERVICE_STATES = frozenset({
+    "started", "stopped", "disabled", "ignored", "error", "request_start",
+    "request_stop", "request_start_balance", "migrate", "relocate", "freeze",
+    "fence", "recovery"})
+# A service in one of these states is not running on its node any more.
+_HA_INACTIVE = frozenset({"stopped", "disabled", "ignored", "error"})
+# An HA service id is exactly "vm:<vmid>" or "ct:<vmid>" with a positive, unpadded vmid.
+_HA_SID_RE = re.compile(r"(vm|ct):([1-9][0-9]{0,8})")
 
 
 async def _ha_state(node: str) -> Tuple[Dict[str, Any], List[str], Set[int]]:
-    """``(manager_status, HA guests still active here, vmids of ALL HA-managed guests)``."""
+    """``(manager_status, HA guests still active here, vmids of ALL HA-managed guests)``.
+
+    Strict: raises PveError when the HA status is unreadable or any service id,
+    node or state is malformed, so unreadable HA data can never look like "no HA
+    guests" and let a shutdown go ahead. A valid empty ``service_status`` is allowed."""
     status = await _pvesh_json("/cluster/ha/status/manager_status")
-    ms = (status.get("manager_status") or {}) if isinstance(status, dict) else {}
-    services = ms.get("service_status") or {}
-    here = sorted(sid for sid, sv in services.items()
-                  if (sv or {}).get("node") == node
-                  and (sv or {}).get("state") not in ("stopped", "disabled", "ignored", "error"))
+    ms = status.get("manager_status") if isinstance(status, dict) else None
+    if not isinstance(ms, dict):
+        raise PveError("HA manager status is unreadable; nothing changed")
+    services = ms.get("service_status")
+    if not isinstance(services, dict):
+        raise PveError("HA service status is missing or malformed; nothing changed")
+    here: List[str] = []
     managed: Set[int] = set()
-    for sid in services:
-        tail = str(sid).split(":", 1)[-1]
-        if tail.isdigit():
-            managed.add(int(tail))
-    return ms, here, managed
+    for sid, sv in services.items():
+        # Only "vm:<vmid>" / "ct:<vmid>" with a positive vmid is a valid id. Anything else raises
+        # rather than being skipped: skipping a malformed row could hide a true HA guest.
+        match = _HA_SID_RE.fullmatch(sid) if isinstance(sid, str) else None
+        if match is None:
+            raise PveError(f"HA service id {sid!r} is malformed; nothing changed")
+        if not isinstance(sv, dict) or not valid_node_name(sv.get("node")):
+            raise PveError(f"HA service {sid} has no valid node; nothing changed")
+        state = sv.get("state")
+        if not isinstance(state, str) or state not in _HA_SERVICE_STATES:
+            raise PveError(f"HA service {sid} has an unknown state {state!r}; nothing changed")
+        managed.add(int(match.group(2)))
+        if sv["node"] == node and state not in _HA_INACTIVE:
+            here.append(sid)
+    return ms, sorted(here), managed
 
 
 async def _running_guests(node: str, skip: Set[int]) -> List[Tuple[int, str]]:
-    """Running, non-template qemu VMs and LXC containers on ``node`` that HA does not manage."""
+    """Running, non-template qemu VMs and LXC containers on ``node`` that HA does not manage.
+
+    Built on running_guests_strict: an unreadable or malformed guest list raises
+    PveError instead of reading as "no guests", so a shutdown never runs on a guess."""
+    guests = await running_guests_strict(node)
+    if guests is None:
+        raise PveError(f"could not list the guests on {node}; nothing changed")
     out: List[Tuple[int, str]] = []
-    for kind in ("qemu", "lxc"):
-        rows = await _pvesh_json(f"/nodes/{node}/{kind}")
-        for r in (rows if isinstance(rows, list) else []):
-            try:
-                vmid = int(r.get("vmid"))
-            except (TypeError, ValueError):
-                continue
-            if r.get("status") == "running" and not r.get("template") and vmid not in skip:
-                out.append((vmid, kind))
+    for guest in guests:  # "qemu:101" / "lxc:200"
+        kind, vmid = guest.split(":", 1)
+        if int(vmid) not in skip:
+            out.append((int(vmid), kind))
     return sorted(out)
+
+
+async def _cluster_view(expect_node: Optional[str] = None) -> Tuple[str, bool, List[str]]:
+    """``(local node name, clustered, online peer names)`` from ONE ``/cluster/status`` read.
+
+    Fail-closed: raises PveError when the read fails or is malformed, has an unknown row,
+    has no single named local node, is ambiguous, or (with ``expect_node``) names another
+    local node. A peer must carry a string name and an explicit online flag, so "no peers"
+    is only ever the answer of a valid reply, never of a failed or partial one."""
+    rows = await _pvesh_json("/cluster/status")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise PveError("could not read this host's cluster status; nothing changed")
+    if any(r.get("type") not in ("node", "cluster") for r in rows):
+        raise PveError("cluster status has an unknown row; nothing changed")
+    nodes = [r for r in rows if r.get("type") == "node"]
+    clusters = [r for r in rows if r.get("type") == "cluster"]
+    names = [r.get("name") for r in nodes]
+    if not all(valid_node_name(name) for name in names) or len(set(names)) != len(names):
+        raise PveError("cluster status has invalid or duplicate node names; nothing changed")
+    local = [r for r in nodes if r.get("local") in (1, True)]
+    if len(local) != 1 or not isinstance(local[0].get("name"), str) or not local[0]["name"]:
+        raise PveError("cluster status has no single local node with a name; nothing changed")
+    name = local[0]["name"]
+    if expect_node is not None and name != expect_node:
+        raise PveError(f"cluster status names {name}, not {expect_node}; nothing changed")
+    if not clusters and len(nodes) == 1:
+        clustered = False
+    elif len(clusters) == 1:
+        clustered = True
+    else:
+        raise PveError("cluster status is ambiguous; nothing changed")
+    peers: List[str] = []
+    for r in nodes:
+        if r is local[0]:
+            continue
+        pname, online = r.get("name"), r.get("online")
+        if type(online) not in (int, bool) or online not in (0, 1):
+            raise PveError("cluster status has a peer row that is unnamed, duplicated or has no "
+                           "online flag; nothing changed")
+        if online in (1, True):
+            peers.append(pname)
+    return name, clustered, sorted(peers)
+
+
+async def _maintenance_topology() -> Tuple[str, bool]:
+    """``(this host's node name, clustered)`` for maintenance, fail-closed.
+
+    The local row's name must also be the one ``local_node_name()`` reports, so an
+    ha-manager call can never be aimed at a different node than this host."""
+    name, clustered, _ = await _cluster_view()
+    here = await local_node_name()
+    if name != here:
+        raise PveError(f"cluster status names {name}, but this host reads as {here}; nothing changed")
+    return name, clustered
 
 
 async def _drain_node(node: str, clustered: bool, skip: Set[int]) -> None:
@@ -875,13 +1307,28 @@ async def _drain_node(node: str, clustered: bool, skip: Set[int]) -> None:
     if that times out) and remember it so maintenance-off starts it again."""
     peers: List[str] = []
     if clustered:
-        rows = await _pvesh_json("/cluster/status") or []
-        peers = [r["name"] for r in rows if r.get("type") == "node"
-                 and r.get("name") != node and r.get("online") in (1, True)]
-    shut = _load_shutdown()
+        # Re-read the topology before moving anything. An unreadable, malformed or ambiguous
+        # answer raises here, so the drain stops with no guest touched; it never reads as "no peers".
+        _name, still_clustered, peers = await _cluster_view(node)
+        if not still_clustered:
+            raise PveError("this host no longer reads as clustered; drain stopped before any guest was touched")
+    shut = await asyncio.to_thread(_load_shutdown)
     for i, (vmid, kind) in enumerate(await _running_guests(node, skip)):
+        _check_abort()  # disable asked the drain to stop: start nothing more
         tool = "qm" if kind == "qemu" else "pct"
-        if peers:
+        # Classify a qemu guest from its live config before touching it. A missing
+        # or empty config is unreadable, not "no PCI": the drain stops, and the
+        # guest is neither moved nor stopped.
+        passthrough = False
+        if kind == "qemu":
+            text = await _vm_config_text(vmid, "qemu")
+            if text is None or not _live_config_text(text).strip():
+                raise PveError(f"cannot read the live config of qemu {vmid}; drain stopped")
+            passthrough = _has_raw_pci_passthrough(text)
+        # A host-bound PCI VM cannot move. Mapped or non-PCI guests still try migration.
+        if peers and not passthrough:
+            # The config read above may have awaited: re-check before moving the guest.
+            _check_abort()
             rc, _, _ = await _run(
                 [tool, "migrate", str(vmid), peers[i % len(peers)],
                  "--online" if kind == "qemu" else "--restart"],
@@ -889,28 +1336,112 @@ async def _drain_node(node: str, clustered: bool, skip: Set[int]) -> None:
             if rc == 0:
                 logger.warning("maintenance: %s %s migrated away", kind, vmid)
                 continue
+        # A migration that failed must not turn into a shutdown after an abort.
+        _check_abort()
+        # Persist the restart intent before stopping anything: if the state cannot
+        # be written, the guest keeps running. The write runs in a thread, so an
+        # abort may arrive meanwhile; check again before the shutdown starts.
+        shut = await asyncio.to_thread(_with_intent, shut, vmid, kind)
+        _check_abort()
         rc, _, _ = await _run([tool, "shutdown", str(vmid), "--timeout", str(_SHUTDOWN_TIMEOUT_S)],
                               check=False, timeout=_SHUTDOWN_TIMEOUT_S + 60)
         if rc != 0:
-            await _run([tool, "stop", str(vmid)], check=False, timeout=120)
+            # The graceful shutdown failed. An abort requested meanwhile stops here: the
+            # intent stays recorded, and no hard stop is issued for a guest disable asked us to leave alone.
+            _check_abort()
+            rc, _, _ = await _run([tool, "stop", str(vmid)], check=False, timeout=120)
+            if rc != 0:
+                # The record stays, so maintenance-off still tries to start the guest.
+                raise PveError(f"{kind} {vmid}: shutdown and stop both failed; restart record kept")
         logger.warning("maintenance: %s %s could not move — shut down", kind, vmid)
-        shut.append({"vmid": vmid, "kind": kind})
-        _save_shutdown(shut)
 
 
-async def _restart_shutdown_guests() -> List[int]:
-    """Start the guests maintenance shut down; any that fail to start stay recorded."""
+async def _guest_state(vmid: int, kind: str) -> str:
+    """``running`` or ``stopped`` for a guest, from ``qm``/``pct status``. A nonzero
+    exit or any other status raises PveError, so the caller keeps the guest's record."""
+    tool = "qm" if kind == "qemu" else "pct"
+    rc, out, _ = await _run([tool, "status", str(vmid)], check=False, timeout=60)
+    m = re.search(r"(?m)^status:\s*(\S+)\s*$", out.decode(errors="replace")) if rc == 0 else None
+    if m and m.group(1) in ("running", "stopped"):
+        return m.group(1)
+    raise PveError(f"{kind} {vmid}: status unknown (rc {rc})")
+
+
+async def _restart_shutdown_guests() -> Tuple[List[int], List[str]]:
+    """Bring back the guests maintenance shut down and return ``(started vmids,
+    failure messages)``. Each guest's real state is checked first: a running guest
+    is not started again, and its record is dropped; a stopped guest is started,
+    and its record is dropped only after the start succeeds. A guest whose status
+    or start fails keeps its record. Progress is saved after every guest, so an
+    interrupted run is safe to repeat."""
+    records = await asyncio.to_thread(_load_shutdown)
     left: List[Dict[str, Any]] = []
     started: List[int] = []
-    for g in _load_shutdown():
-        tool = "qm" if g.get("kind") == "qemu" else "pct"
-        rc, _, _ = await _run([tool, "start", str(g["vmid"])], check=False, timeout=120)
-        if rc == 0:
-            started.append(g["vmid"])
-        else:
+    failures: List[str] = []
+    for idx, g in enumerate(records):
+        vmid, kind = int(g["vmid"]), g["kind"]
+        tool = "qm" if kind == "qemu" else "pct"
+        keep = True
+        try:
+            if await _guest_state(vmid, kind) == "stopped":
+                rc, _, _ = await _run([tool, "start", str(vmid)], check=False, timeout=120)
+                if rc == 0:
+                    started.append(vmid)
+                    keep = False
+                else:
+                    failures.append(f"{kind} {vmid}: start failed (rc {rc})")
+            else:
+                keep = False  # already running: nothing to start, the record is done
+        except PveError as e:
+            failures.append(str(e))
+        if keep:
             left.append(g)
-    _save_shutdown(left)
-    return started
+        await asyncio.to_thread(_save_shutdown, left + records[idx + 1:])
+    return started, failures
+
+
+class _DrainAborted(PveError):
+    """The drain stopped because disable asked it to. Not a failure: the next
+    disable, once the running command has finished, restores normally."""
+
+
+def _check_abort() -> None:
+    """Raise _DrainAborted when disable has asked the drain to stop. Called before
+    each new operation, so the drain starts nothing after the request."""
+    if _drain_abort:
+        raise _DrainAborted("maintenance drain aborted by disable; run disable again "
+                            "once the running command has finished")
+
+
+def _drain_active() -> bool:
+    """True while the background drain task is still running."""
+    return _drain_task is not None and not _drain_task.done()
+
+
+def _drain_failure() -> Optional[str]:
+    """Cause of the background drain's exception, or None. Only a finished drain
+    that raised counts; a cancelled one is a normal end, and an abort requested by
+    disable is reported by :func:`_drain_was_aborted` instead."""
+    if _drain_task is None or not _drain_task.done() or _drain_task.cancelled():
+        return None
+    exc = _drain_task.exception()
+    if exc is None or isinstance(exc, _DrainAborted):
+        return None
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _drain_was_aborted() -> bool:
+    """True when the finished drain stopped because disable aborted it."""
+    if _drain_task is None or not _drain_task.done() or _drain_task.cancelled():
+        return False
+    return isinstance(_drain_task.exception(), _DrainAborted)
+
+
+def _maybe_enabled(node: str, message: str) -> Dict[str, Any]:
+    """ERROR for an enable whose ha-manager call was sent but whose outcome is not clean.
+    An error code does not prove "no effect", so the host may already be in HA maintenance;
+    the marker tells the caller to stop and reconcile rather than attempt cleanup."""
+    return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": True, "message": message}
 
 
 async def node_maintenance(action: str) -> Dict[str, Any]:
@@ -923,34 +1454,105 @@ async def node_maintenance(action: str) -> Dict[str, Any]:
     starts the guests shut down for it. Always answers with the current state:
     ``{status, node, maintenance, ha_guests, local_guests, draining}`` — empty
     ``ha_guests`` and ``local_guests`` means safe to reboot."""
-    global _drain_task
+    global _drain_task, _drain_abort
     # Reject unknown actions.
     if action not in ("enable", "disable", "status"):
         return {"status": "ERROR", "message": f"unknown maintenance action {action!r}"}
-    node = await local_node_name()
-    clustered = bool(await cluster_info())
-    if action != "status" and clustered:
-        rc, _, err = await _run(["ha-manager", "crm-command", "node-maintenance", action, node],
-                                check=False, timeout=30)
-        if rc != 0:
+    # The topology comes first and is fail-closed: an unknown topology raises before any
+    # ha-manager call, drain or shutdown, so nothing is changed on a guess.
+    node, clustered = await _maintenance_topology()
+    # A failed or aborted drain stays visible: a new enable is refused until disable clears it.
+    failure = _drain_failure()
+    # Once disable has asked for an abort, status and enable stay ERROR until a completed
+    # disable clears it, even when the drain then finished normally.
+    aborted = _drain_abort or _drain_was_aborted()
+    if action == "disable" and _drain_active():
+        # A command is still in flight on the server. Killing the local client would not
+        # stop it, so only ask the drain to stop before its next step, and change nothing
+        # else: HA maintenance stays on, no guest is started, no record is cleared.
+        _drain_abort = True
+        return {"status": "ERROR", "node": node, "draining": True,
+                "message": "maintenance drain is still running; it was asked to stop before its "
+                           "next step. Let the running command finish, then run disable again."}
+    recovery_blocker = await _ha_recovery_blocker()
+    if recovery_blocker:
+        return {"status": "ERROR", "node": node, "message": recovery_blocker}
+    if action in ("enable", "disable"):
+        # Fail closed before any ha-manager call, drain or guest restart: a saved task record
+        # (or an unreadable one) means an earlier maintenance task's outcome is not resolved.
+        # Only the guard is here; the journal is not yet tied to live task submission.
+        try:
+            task = await asyncio.to_thread(_load_task_intent)
+        except (PveError, OSError) as e:
             return {"status": "ERROR", "node": node,
-                    "message": f"ha-manager node-maintenance {action} failed: "
-                               f"{err.decode('utf-8', 'replace').strip()[:300]}"}
-    ms, ha_here, managed = await _ha_state(node) if clustered else ({}, [], set())
-    if action == "enable" and not (_drain_task and not _drain_task.done()):
-        _drain_task = asyncio.ensure_future(_drain_node(node, clustered, managed))
-    restarted: List[int] = []
-    if action == "disable":
-        if _drain_task and not _drain_task.done():
-            _drain_task.cancel()
-        _drain_task = None
-        restarted = await _restart_shutdown_guests()
-    draining = bool(_drain_task and not _drain_task.done())
-    local = [] if action == "disable" else [f"{k}:{v}" for v, k in await _running_guests(node, managed)]
-    maint = ((ms.get("node_status") or {}).get(node) == "maintenance") if clustered else (
-        action == "enable" or bool(_load_shutdown()))
-    return {"status": "SUCCESS", "node": node, "maintenance": maint, "ha_guests": ha_here,
-            "local_guests": local, "draining": draining, "restarted": restarted}
+                    "message": f"maintenance-task outcome is unresolved: the task journal is "
+                               f"unreadable ({e}); operator reconciliation is required"}
+        if task is not None:
+            return {"status": "ERROR", "node": node,
+                    "message": "maintenance-task outcome is unresolved: a saved task record is "
+                               "present on this host; operator reconciliation is required"}
+    if action == "enable" and (failure or aborted):
+        problem = f"maintenance drain failed: {failure}" if failure else "maintenance drain was aborted"
+        return {"status": "ERROR", "node": node, "message": f"{problem}; disable to clear it first"}
+    if action == "enable" and await running_guests_strict(node) is None:
+        # An enable starts a drain that moves or stops these guests, so an unreadable guest
+        # list is refused before any change, not discovered after ha-manager has acted.
+        raise PveError(f"could not list the guests on {node}; nothing changed")
+    # Set once an ha-manager enable has been sent. From then on the outcome is uncertain, so
+    # any failure must say the host may already be in HA maintenance.
+    enable_sent = False
+    if action != "status" and clustered:
+        # Preflight: the HA state must read cleanly BEFORE ha-manager changes anything.
+        # Malformed HA data raises here, so no state change is issued and no drain starts.
+        await _ha_state(node)
+        enable_sent = action == "enable"
+        try:
+            rc, _, err = await _run(["ha-manager", "crm-command", "node-maintenance", action, node],
+                                    check=False, timeout=30)
+        except Exception as e:  # noqa: BLE001 — a timeout or other error after dispatch
+            if enable_sent:
+                return _maybe_enabled(node, f"ha-manager enable outcome unknown: {e}")
+            raise
+        if rc != 0:
+            detail = err.decode("utf-8", "replace").strip()[:300]
+            if enable_sent:
+                return _maybe_enabled(node, f"ha-manager enable failed (rc {rc}): {detail}")
+            return {"status": "ERROR", "node": node,
+                    "message": f"ha-manager node-maintenance {action} failed: {detail}"}
+    try:
+        # Re-read the HA state after any ha-manager change: the result reports this fresh read,
+        # and a malformed read raises here, before a drain can start.
+        ms, ha_here, managed = await _ha_state(node) if clustered else ({}, [], set())
+        if action == "enable" and not _drain_active():
+            _drain_abort = False  # a genuinely new drain starts unaborted
+            _drain_task = asyncio.ensure_future(_drain_node(node, clustered, managed))
+        restarted: List[int] = []
+        start_failures: List[str] = []
+        if action == "disable":
+            # No drain is running here (checked above), so the restart cannot race a shutdown.
+            _drain_task = None
+            _drain_abort = False
+            restarted, start_failures = await _restart_shutdown_guests()
+        draining = _drain_active()
+        local = [] if action == "disable" else [f"{k}:{v}" for v, k in await _running_guests(node, managed)]
+        maint = ((ms.get("node_status") or {}).get(node) == "maintenance") if clustered else (
+            action == "enable" or bool(await asyncio.to_thread(_load_shutdown)))
+    except Exception as e:  # noqa: BLE001
+        if enable_sent:
+            return _maybe_enabled(node, f"ha-manager enable was sent but the follow-up failed: {e}")
+        raise
+    result = {"status": "SUCCESS", "node": node, "maintenance": maint, "ha_guests": ha_here,
+              "local_guests": local, "draining": draining, "restarted": restarted}
+    # A drain that died, a drain that was aborted (until disable finishes it), or a guest
+    # that could not be brought back, is never a success.
+    problems = list(start_failures)
+    if failure:
+        problems.insert(0, f"maintenance drain failed: {failure}")
+    if aborted and action != "disable":
+        problems.insert(0, "maintenance drain was aborted; run disable to finish")
+    if problems:
+        result.update(status="ERROR", message="; ".join(problems))
+    return result
 
 
 # A Proxmox node name as the hub may send it (a hostname label, no shell metacharacters).
@@ -1072,6 +1674,9 @@ async def set_ha_node_maintenance(node: Any, enable: Any) -> Dict[str, Any]:
             res["message"] = (f"{node}: maintenance mode disable requested; OS-update drain "
                               f"cancelled, {len(res.get('restarted') or [])} guest(s) restarted")
         return res
+    recovery_blocker = await _ha_recovery_blocker()
+    if recovery_blocker:
+        return {"status": "ERROR", "node": node, "message": recovery_blocker}
     # HA must be active, or ha-manager would queue a command nobody acts on (until
     # someone adds an HA resource, much later).
     if await ha_maintenance_nodes() is None:
@@ -1105,16 +1710,66 @@ def node_reboot_argv(node: str) -> List[str]:
 
 async def running_guests_strict(node: str) -> Optional[List[str]]:
     """Running, non-template guests on ``node`` as ``["qemu:101", ...]``; None
-    when either list can't be read, so a failed read never looks like "no
-    guests" to the reboot check."""
+    when the guest list can't be trusted, so an unreadable or malformed answer
+    never looks like "no guests" to the reboot check. None when either list
+    isn't a list, a row isn't a dict, a row has no valid VM ID, a row's template
+    flag isn't 0/1 (or absent/bool), or a non-template row's status isn't
+    "running" or "stopped" (absent or unknown)."""
     found: List[str] = []
     for kind in ("qemu", "lxc"):
         rows = await _pvesh_json(f"/nodes/{node}/{kind}")
         if not isinstance(rows, list):
             return None
-        found += [f"{kind}:{r.get('vmid')}" for r in rows
-                  if isinstance(r, dict) and r.get("status") == "running" and not r.get("template")]
+        for r in rows:
+            if not isinstance(r, dict):
+                return None
+            # VM IDs are numbers; accept a plain-digit string too and store it as an int.
+            vmid = r.get("vmid")
+            if isinstance(vmid, str) and vmid.isascii() and vmid.isdigit():
+                vmid = int(vmid)
+            if isinstance(vmid, bool) or not isinstance(vmid, int) or vmid < 0:
+                return None
+            # The template flag must be an explicit 0/1 (or bool, or absent): any other
+            # value is malformed, and a truthy junk value must not hide a running guest.
+            flag = r.get("template")
+            if flag is None or (type(flag) is bool and not flag) or (type(flag) is int and flag == 0):
+                is_template = False
+            elif (type(flag) is bool and flag) or (type(flag) is int and flag == 1):
+                is_template = True
+            else:
+                return None
+            if is_template:
+                continue
+            status = r.get("status")
+            if status not in ("running", "stopped"):
+                return None
+            if status == "running":
+                found.append(f"{kind}:{vmid}")
     return sorted(found)
+
+
+async def _local_reboot_blocker() -> Optional[str]:
+    """Why this host must not reboot now, or None when it may. Used only for a LOCAL target.
+
+    The caller has already validated the topology with ``_cluster_view`` and chosen the local
+    branch, so this does not read the cluster again. A saved or unreadable maintenance-task
+    record (host-local journal) refuses, and so does any drain that is running, failed or was
+    aborted. The journal is host-local only, so it says nothing about a remote node."""
+    recovery_blocker = await _ha_recovery_blocker()
+    if recovery_blocker:
+        return recovery_blocker
+    # Read the journal off the event loop. Unreadable state refuses, and is never read as "no task".
+    try:
+        task = await asyncio.to_thread(_load_task_intent)
+    except (PveError, OSError) as e:
+        return ("maintenance-task outcome is unresolved: the task journal is unreadable "
+                f"({e}); operator reconciliation is required")
+    if task is not None:
+        return ("maintenance-task outcome is unresolved: a saved task record is present on this "
+                "host; operator reconciliation is required")
+    if _drain_active() or _drain_failure() or _drain_abort or _drain_was_aborted():
+        return "a maintenance drain is running, failed or was aborted on this host"
+    return None
 
 
 async def reboot_ha_node(node: Any, reboot_local) -> Dict[str, Any]:
@@ -1130,6 +1785,10 @@ async def reboot_ha_node(node: Any, reboot_local) -> Dict[str, Any]:
     # Validate the node.
     if not valid_node_name(node):
         return {"status": "ERROR", "message": "invalid node name"}
+    recovery_blocker = await _ha_recovery_blocker()
+    if recovery_blocker:
+        return {"status": "ERROR", "node": node,
+                "message": f"refusing to reboot: {recovery_blocker}"}
     members = await cluster_node_names()
     if members is None:
         return {"status": "ERROR", "node": node,
@@ -1155,8 +1814,17 @@ async def reboot_ha_node(node: Any, reboot_local) -> Dict[str, Any]:
         return {"status": "ERROR", "node": node, "running_guests": guests,
                 "message": f"refusing to reboot: {len(guests)} guest(s) still running on "
                            f"{node} ({shown}); wait for the migration to finish or shut them down"}
-    # Reboot: this host via the privileged local path, any other node via the API.
-    if node == await local_node_name():
+    # Reboot: this host via the privileged local path, any other node via the API. The topology
+    # is read once with _cluster_view, which refuses malformed, duplicated or ambiguous status
+    # with an explicit error. A failed or mismatched hostname fallback never picks the branch.
+    try:
+        local, _clustered, _peers = await _cluster_view()
+    except PveError as e:
+        return {"status": "ERROR", "node": node, "message": f"refusing to reboot: {e}"}
+    if node == local:
+        blocker = await _local_reboot_blocker()
+        if blocker:
+            return {"status": "ERROR", "node": node, "message": f"refusing to reboot: {blocker}"}
         res = await reboot_local()
         res = res if isinstance(res, dict) else {"status": "ERROR", "message": "no result"}
         res["node"] = node
