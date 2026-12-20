@@ -899,6 +899,27 @@ def test_ha_pci_target_own_migrate_lock_blocks_shutdown(monkeypatch, tmp_path):
         assert pve_cmds._load_shutdown() == []
 
 
+@pytest.mark.parametrize("state", ["error", "freeze", "recovery", "migrate"])
+def test_ha_pci_shutdown_refused_unless_ha_state_is_started(monkeypatch, tmp_path, state):
+    """A running PCI HA guest whose HA service is not `started` (error, freeze, recovery or a
+    transition) is never shut down: the drain refuses before recording stop_pending or
+    running qm shutdown, so the stop cannot be queued and acted on later."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    calls = []
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\nhostpci0: 0000:03:00.0\n"
+
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    services = {"vm:200": {"node": "pve1", "state": state}}
+    monkeypatch.setattr(pve_cmds, "_run", _drain_guard_run(calls, services))
+    with pytest.raises(pve_cmds.PveError, match=f"vm:200.*{state}.*shutdown refused"):
+        asyncio.run(pve_cmds._drain_ha_pci("pve1", {200, 202}))
+    assert not [c for c in calls if c[0] in ("qm", "pct")]
+    assert pve_cmds._load_shutdown() == []
+
+
 def test_unresolved_ha_shutdown_is_not_restarted(monkeypatch, tmp_path):
     """An uncertain HA shutdown remains recorded rather than being restarted."""
     monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")

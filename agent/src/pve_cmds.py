@@ -1376,6 +1376,10 @@ async def _drain_ha_pci(node: str, managed: Set[int], *, check_locks: bool = Fal
             if time.monotonic() >= deadline:
                 raise PveError(f"{node}: HA maintenance did not become active")
             await asyncio.sleep(5)
+        # Fail closed: only a normal `started` HA service may be shut down. Error, freeze,
+        # recovery or a transition would make the shutdown refused or queued for later.
+        if service.get("state") != "started":
+            raise PveError(f"vm:{vmid}: HA state is {service.get('state')!r}; shutdown refused")
         if (vmid, kind) not in await _running_guests(node, set()):
             continue
         records = await asyncio.to_thread(_load_shutdown)
