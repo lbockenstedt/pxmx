@@ -528,7 +528,8 @@ EnvironmentFile=$INSTALL_DIR/pxmx/.env
 # LM_HUB_CA_CERT so this spoke verifies the hub.
 Environment=LM_PXMX_AGENT_PORT=$PXMX_AGENT_PORT_UNIT LM_HUB_TLS_VERIFY=$HUB_TLS_VERIFY_ENV$_TLS_CA_UNIT
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Permit sudo's identity switch and audit record, not ambient root privileges.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_AUDIT_WRITE
 ExecStart=$INSTALL_DIR/pxmx/venv/bin/python3 -m src.control_plane $ID_ARG --hub "\${HUB_URL}" $SECRET_ARG $HUB_SECRET_ARG
 StandardOutput=append:/var/log/lm/lm-pxmx.log
 StandardError=append:/var/log/lm/lm-pxmx.log
