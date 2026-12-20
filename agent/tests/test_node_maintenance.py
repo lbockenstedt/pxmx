@@ -1615,3 +1615,242 @@ def test_empty_config_stops_drain_before_vm_mutation(monkeypatch, tmp_path, cont
         asyncio.run(pve_cmds._drain_node("pve1", True, set()))
     assert not [c for c in calls if c[0] == "qm" and c[1] != "config"]
     assert pve_cmds._load_shutdown() == []
+
+
+def _late_backup_blockers(state):
+    """Maintenance blockers that show a backup lock on guest 200 only after ``state['appeared']``
+    is set, so a test can make the backup start at an exact point of the drain."""
+    async def blockers(_node):
+        return [_lock(200, "backup")] if state["appeared"] else []
+    return blockers
+
+
+def test_ha_pci_blocker_after_ha_wait_stops_before_shutdown(monkeypatch, tmp_path):
+    """A backup that starts while the HA maintenance wait runs stops the PCI drain before the
+    stop_pending record is written or qm shutdown runs. No record is left behind."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    state = {"appeared": False}
+    calls = []
+
+    async def guests(_node, _skip):
+        return [(200, "qemu")]
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\nhostpci0: 0000:03:00.0\n"
+
+    async def ha_state(_node):
+        state["appeared"] = True  # the backup starts during the HA wait
+        return ({"node_status": {"pve1": "maintenance"},
+                 "service_status": {"vm:200": {"node": "pve1", "state": "started"}}},
+                [], {200})
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", _late_backup_blockers(state))
+    monkeypatch.setattr(pve_cmds, "_running_guests", guests)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha_state)
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, calls))
+    with pytest.raises(pve_cmds.PveError, match="restart preflight"):
+        asyncio.run(pve_cmds._drain_ha_pci("pve1", {200}, check_locks=True))
+    assert not [c for c in calls if c[0] in ("qm", "pct")]
+    assert pve_cmds._load_shutdown() == []
+
+
+def test_drain_blocker_during_config_read_stops_before_migration(monkeypatch, tmp_path):
+    """A backup that starts while the guest config is read stops the drain before the
+    migration, so the guest is not moved, shut down or recorded."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    state = {"appeared": False}
+    calls = []
+
+    async def vm_text(_vmid, _kind):
+        state["appeared"] = True  # the backup starts during the awaited config read
+        return "memory: 2048\n"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", _late_backup_blockers(state))
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_run", _qemu_drain_run(
+        calls, [{"vmid": 200, "status": "running"}]))
+    with pytest.raises(pve_cmds.PveError, match="restart preflight"):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), check_locks=True))
+    assert not [c for c in calls if c[0] in ("qm", "pct")]
+    assert pve_cmds._load_shutdown() == []
+
+
+def test_drain_blocker_after_failed_migration_skips_shutdown(monkeypatch, tmp_path):
+    """A backup that starts during a failed migration stops the drain before the shutdown
+    intent is written or the guest is shut down."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    state = {"appeared": False}
+    calls = []
+    failing_run = _qemu_drain_run(calls, [{"vmid": 200, "status": "running"}],
+                                  failing=[("qm", "migrate")])
+
+    async def run(argv, **kwargs):
+        if argv[:2] == ["qm", "migrate"]:
+            state["appeared"] = True  # the backup starts during the failing migration
+        return await failing_run(argv, **kwargs)
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\n"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", _late_backup_blockers(state))
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    with pytest.raises(pve_cmds.PveError, match="restart preflight"):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), check_locks=True))
+    assert len([c for c in calls if c[:2] == ["qm", "migrate"]]) == 1
+    assert not [c for c in calls if c[0] == "qm" and c[1] in ("shutdown", "stop")]
+    assert pve_cmds._load_shutdown() == []
+
+
+def test_drain_blocker_after_failed_shutdown_skips_force_stop(monkeypatch, tmp_path):
+    """A backup that starts during a failed graceful shutdown stops the drain before the hard
+    stop. The restart intent written before the shutdown stays, so maintenance-off restarts it."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    state = {"appeared": False}
+    calls = []
+    failing_run = _qemu_drain_run(calls, [{"vmid": 200, "status": "running"}],
+                                  failing=[("qm", "shutdown")])
+
+    async def run(argv, **kwargs):
+        if argv[:2] == ["qm", "shutdown"]:
+            state["appeared"] = True  # the backup starts during the failing shutdown
+        return await failing_run(argv, **kwargs)
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\nhostpci0: mapping=gpu-a,pcie=1\n"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", _late_backup_blockers(state))
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    with pytest.raises(pve_cmds.PveError, match="restart preflight"):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), check_locks=True))
+    assert len([c for c in calls if c[:2] == ["qm", "shutdown"]]) == 1
+    assert not [c for c in calls if c[0] == "qm" and c[1] == "stop"]
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
+
+
+def test_disable_during_pre_migration_blocker_check_stops_before_migrate(monkeypatch, tmp_path):
+    """A disable that arrives while the pre-migration blocker check is in flight stops the drain
+    before the migrate command runs. The check itself reports no blockers, so only the abort
+    check after it can stop the migration."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    checks = []
+    calls = []
+
+    async def blockers(_node):
+        checks.append(1)
+        if len(checks) == 2:  # call 1 is the top-of-loop check; call 2 is pre-migration
+            pve_cmds._drain_abort = True
+        return []
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\n"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_run", _qemu_drain_run(
+        calls, [{"vmid": 200, "status": "running"}]))
+    with pytest.raises(pve_cmds._DrainAborted):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), check_locks=True))
+    assert len(checks) == 2
+    assert not [c for c in calls if c[0] in ("qm", "pct")]
+    assert pve_cmds._load_shutdown() == []
+
+
+def test_disable_during_pre_force_stop_blocker_check_skips_stop(monkeypatch, tmp_path):
+    """A disable that arrives while the pre-force-stop blocker check is in flight stops the drain
+    before the hard stop. The intent written before the failed shutdown is kept."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    checks = []
+    calls = []
+
+    async def blockers(_node):
+        checks.append(1)
+        if len(checks) == 3:  # 1: top-of-loop, 2: pre-persist, 3: pre-force-stop
+            pve_cmds._drain_abort = True
+        return []
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\nhostpci0: mapping=gpu-a,pcie=1\n"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_run", _qemu_drain_run(
+        calls, [{"vmid": 200, "status": "running"}], failing=[("qm", "shutdown")]))
+    with pytest.raises(pve_cmds._DrainAborted):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), check_locks=True))
+    assert len(checks) == 3
+    assert not [c for c in calls if c[0] == "qm" and c[1] == "stop"]
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
+
+
+def test_disable_during_final_ha_blocker_check_writes_no_record(monkeypatch, tmp_path):
+    """A disable that arrives during the blocker check after the HA maintenance wait stops the PCI
+    drain before the stop_pending record is written or qm shutdown runs."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    checks = []
+    calls = []
+
+    async def blockers(_node):
+        checks.append(1)
+        if len(checks) == 2:  # 1: before the HA wait, 2: after it
+            pve_cmds._drain_abort = True
+        return []
+
+    async def guests(_node, _skip):
+        return [(200, "qemu")]
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\nhostpci0: 0000:03:00.0\n"
+
+    async def ha_state(_node):
+        return ({"node_status": {"pve1": "maintenance"},
+                 "service_status": {"vm:200": {"node": "pve1", "state": "started"}}},
+                [], {200})
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_running_guests", guests)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha_state)
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, calls))
+    with pytest.raises(pve_cmds._DrainAborted):
+        asyncio.run(pve_cmds._drain_ha_pci("pve1", {200}, check_locks=True))
+    assert len(checks) == 2
+    assert not [c for c in calls if c[0] in ("qm", "pct")]
+    assert pve_cmds._load_shutdown() == []
+
+
+def test_disable_during_pre_persist_blocker_check_writes_no_intent(monkeypatch, tmp_path):
+    """A disable that arrives during the blocker check before the shutdown intent is written stops
+    the drain before any restart record is persisted or the guest is shut down."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    checks = []
+    calls = []
+
+    async def blockers(_node):
+        checks.append(1)
+        if len(checks) == 2:  # 1: top-of-loop check, 2: pre-persist check
+            pve_cmds._drain_abort = True
+        return []
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\nhostpci0: mapping=gpu-a,pcie=1\n"
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_run", _qemu_drain_run(
+        calls, [{"vmid": 200, "status": "running"}]))
+    with pytest.raises(pve_cmds._DrainAborted):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), check_locks=True))
+    assert len(checks) == 2
+    assert not [c for c in calls if c[0] == "qm" and c[1] in ("shutdown", "stop")]
+    assert pve_cmds._load_shutdown() == []

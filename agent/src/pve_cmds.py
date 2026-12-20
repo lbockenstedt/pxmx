@@ -1382,6 +1382,12 @@ async def _drain_ha_pci(node: str, managed: Set[int], *, check_locks: bool = Fal
             raise PveError(f"vm:{vmid}: HA state is {service.get('state')!r}; shutdown refused")
         if (vmid, kind) not in await _running_guests(node, set()):
             continue
+        # The HA wait above may have run for minutes: re-check before recording or stopping.
+        # Checking before the record is written keeps a newly found blocker from leaving a pending record.
+        if check_locks and await _drain_blockers(node, vmid):
+            raise PveError("maintenance blockers appeared during drain; restart preflight")
+        # The blocker check above awaited: a disable that arrived meanwhile must stop before any record is written.
+        _check_abort()
         records = await asyncio.to_thread(_load_shutdown)
         if any(item["vmid"] == vmid for item in records):
             raise PveError(f"vm:{vmid}: an earlier maintenance record exists")
@@ -1451,6 +1457,10 @@ async def _drain_node(node: str, clustered: bool, skip: Set[int], *,
         if peers and not passthrough:
             # The config read above may have awaited: re-check before moving the guest.
             _check_abort()
+            if check_locks and await _drain_blockers(node, vmid):
+                raise PveError("maintenance blockers appeared during drain; restart preflight")
+            # The blocker check above awaited: a disable that arrived meanwhile must stop the migration.
+            _check_abort()
             rc, _, _ = await _run(
                 [tool, "migrate", str(vmid), peers[i % len(peers)],
                  "--online" if kind == "qemu" else "--restart"],
@@ -1461,6 +1471,12 @@ async def _drain_node(node: str, clustered: bool, skip: Set[int], *,
         if require_maintenance and not passthrough:
             raise PveError(f"{kind} {vmid}: could not migrate; drain stopped")
         # A migration that failed must not turn into a shutdown after an abort.
+        _check_abort()
+        # A failed migration or config read may have awaited: check before persisting the
+        # shutdown intent, so a newly found blocker leaves no pending record behind.
+        if check_locks and await _drain_blockers(node, vmid):
+            raise PveError("maintenance blockers appeared during drain; restart preflight")
+        # The blocker check above awaited: a disable that arrived meanwhile must stop before the intent is written.
         _check_abort()
         # Persist the restart intent before stopping anything: if the state cannot
         # be written, the guest keeps running. The write runs in a thread, so an
@@ -1475,6 +1491,12 @@ async def _drain_node(node: str, clustered: bool, skip: Set[int], *,
             _check_abort()
             if require_maintenance or not passthrough:
                 raise PveError(f"{kind} {vmid}: graceful shutdown failed; force-off not approved")
+            # The failed shutdown may have awaited: re-check before a hard stop. The intent
+            # recorded above stays, so maintenance-off still restarts the guest.
+            if check_locks and await _drain_blockers(node, vmid):
+                raise PveError("maintenance blockers appeared during drain; restart preflight")
+            # The blocker check above awaited: a disable that arrived meanwhile must stop the hard stop.
+            _check_abort()
             rc, _, _ = await _run([tool, "stop", str(vmid)], check=False, timeout=120)
             if rc != 0:
                 # The record stays, so maintenance-off still tries to start the guest.
