@@ -375,4 +375,3 @@ async def test_separate_process_holds_then_releases_lock(tmp_path):
             proc.kill()
             proc.wait(timeout=15)
         proc.stdout.close()
-
