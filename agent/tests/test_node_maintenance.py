@@ -92,6 +92,31 @@ def test_maintenance_failure_and_bad_action(monkeypatch):
     assert asyncio.run(pve_cmds.node_maintenance("reboot"))["status"] == "ERROR"
 
 
+def test_maintenance_mutations_are_serialized_while_status_remains_available(monkeypatch):
+    """A second transition cannot race an in-flight enable."""
+    monkeypatch.setattr(pve_cmds, "_maintenance_mutating", False)
+
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handler(action):
+            if action == "enable":
+                entered.set()
+                await release.wait()
+            return {"status": "SUCCESS", "action": action}
+
+        monkeypatch.setattr(pve_cmds, "_node_maintenance", handler)
+        first = asyncio.create_task(pve_cmds.node_maintenance("enable"))
+        await entered.wait()
+        assert (await pve_cmds.node_maintenance("disable"))["status"] == "ERROR"
+        assert (await pve_cmds.node_maintenance("status"))["status"] == "SUCCESS"
+        release.set()
+        assert (await first)["status"] == "SUCCESS"
+
+    asyncio.run(scenario())
+
+
 def test_drain_migrates_then_shuts_down_what_cannot_move(monkeypatch, tmp_path):
     monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
 
@@ -125,6 +150,109 @@ def test_drain_migrates_then_shuts_down_what_cannot_move(monkeypatch, tmp_path):
     assert asyncio.run(pve_cmds._restart_shutdown_guests()) == ([201], [])
     assert calls == [["qm", "status", "201"], ["qm", "start", "201"]]
     assert pve_cmds._load_shutdown() == []
+
+
+def test_preflight_drain_waits_for_maintenance_before_migration(monkeypatch, tmp_path):
+    """A successful enable request is not yet confirmation of maintenance."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    events = []
+    states = iter(["online", "maintenance"])
+
+    async def cluster(_node):
+        return "pve1", True, ["pve2"]
+
+    async def ha(_node):
+        state = next(states)
+        events.append(state)
+        return {"node_status": {"pve1": state}}, [], set()
+
+    async def guests(_node, _skip):
+        return [(200, "qemu")]
+
+    async def config(_vmid, _kind):
+        return "memory: 2048\n"
+
+    async def run(argv, **_kwargs):
+        events.append(argv[:2])
+        return 0, b"", b""
+
+    async def sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(pve_cmds, "_cluster_view", cluster)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha)
+    monkeypatch.setattr(pve_cmds, "_running_guests", guests)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", config)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    monkeypatch.setattr(pve_cmds, "asyncio", types.SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread))
+    asyncio.run(pve_cmds._drain_node("pve1", True, set(), require_maintenance=True))
+    assert events == ["online", "maintenance", ["qm", "migrate"]]
+
+
+@pytest.mark.parametrize("pci", [False, True])
+def test_preflight_drain_never_forces_or_stops_unmigrated_guests(monkeypatch, tmp_path, pci):
+    """Rolling patch fails rather than hard-stopping PCI or shutting down other guests."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    calls = []
+
+    async def cluster(_node):
+        return "pve1", True, ["pve2"]
+
+    async def ha(_node):
+        return {"node_status": {"pve1": "maintenance"}}, [], set()
+
+    async def guests(_node, _skip):
+        return [(200, "qemu")]
+
+    async def config(_vmid, _kind):
+        return "memory: 2048\n" + ("hostpci0: 0000:03:00.0\n" if pci else "")
+
+    async def run(argv, **_kwargs):
+        calls.append(argv)
+        return 1, b"", b"failure"
+
+    monkeypatch.setattr(pve_cmds, "_cluster_view", cluster)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha)
+    monkeypatch.setattr(pve_cmds, "_running_guests", guests)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", config)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    with pytest.raises(pve_cmds.PveError, match="graceful shutdown failed" if pci else "could not migrate"):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), require_maintenance=True))
+    assert [call[1] for call in calls] == (["shutdown"] if pci else ["migrate"])
+
+
+def test_preflight_drain_stops_if_new_blockers_appear(monkeypatch, tmp_path):
+    """New locks need a fresh hub-authorized preflight, not an unattended unlock."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    calls = []
+
+    async def cluster(_node):
+        return "pve1", True, ["pve2"]
+
+    async def ha(_node):
+        return {"node_status": {"pve1": "maintenance"}}, [], set()
+
+    async def guests(_node, _skip):
+        return [(200, "qemu")]
+
+    async def blockers(_node):
+        return [{"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}]
+
+    async def run(argv, **_kwargs):
+        calls.append(argv)
+        return 0, b"", b""
+
+    monkeypatch.setattr(pve_cmds, "_cluster_view", cluster)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha)
+    monkeypatch.setattr(pve_cmds, "_running_guests", guests)
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    with pytest.raises(pve_cmds.PveError, match="restart preflight"):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set(), check_locks=True, require_maintenance=True))
+    assert calls == []
 
 
 def test_standalone_host_shuts_guests_down(monkeypatch, tmp_path):
@@ -186,22 +314,449 @@ def test_drain_skips_migration_for_raw_pci_vm(monkeypatch, tmp_path):
     assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
 
 
-def test_drain_migrates_mapped_only_pci_vm_without_shutdown(monkeypatch, tmp_path):
-    """A mapped-only ``hostpci0: mapping=...`` VM is migrated, and shut down only on failure."""
-    calls = _one_vm_drain(monkeypatch, tmp_path,
-                          "memory: 2048\nhostpci0: mapping=gpu-a,pcie=1\n")
-    assert ["qm", "migrate", "200", "pve2", "--online"] in calls
-    assert not any(c[:2] == ["qm", "shutdown"] for c in calls)
+def test_ha_pci_shutdown_waits_for_stopped_state(monkeypatch, tmp_path):
+    """Track the HA shutdown before dispatch and only finish after it stops."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    calls = []
+
+    async def guests(_node, _skip):
+        return [(200, "qemu")]
+
+    async def config(_vmid, _kind):
+        return "memory: 2048\nhostpci0: 0000:03:00.0\n"
+
+    async def ha_state(_node):
+        state = "stopped" if calls else "started"
+        return ({"node_status": {"pve1": "maintenance"},
+                 "service_status": {"vm:200": {"node": "pve1", "state": state}}},
+                [] if calls else ["vm:200"], {200})
+
+    async def run(argv, **_kwargs):
+        assert pve_cmds._load_shutdown() == [
+            {"vmid": 200, "kind": "qemu", "ha_phase": "stop_pending"}]
+        calls.append(argv)
+        return 0, b"", b""
+
+    async def guest_state(_vmid, _kind):
+        return "stopped"
+
+    monkeypatch.setattr(pve_cmds, "_running_guests", guests)
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", config)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha_state)
+    monkeypatch.setattr(pve_cmds, "_guest_state", guest_state)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    asyncio.run(pve_cmds._drain_ha_pci("pve1", {200}))
+    assert calls == [["qm", "shutdown", "200"]]
+    assert pve_cmds._load_shutdown() == [
+        {"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}]
+
+
+def test_maintenance_blockers_include_vm_locks_and_active_tasks(monkeypatch):
+    """A VM lock or running backup keeps maintenance waiting."""
+    async def cluster(_node):
+        return "pve1", True, ["pve2"]
+
+    async def get(path):
+        if path == "/cluster/resources":
+            return [{"type": "qemu", "vmid": 200, "node": "pve1"},
+                    {"type": "qemu", "vmid": 201, "node": "pve2"}]
+        if path == "/nodes/pve1/qemu/200/config":
+            return {"lock": "backup"}
+        return {"memory": 1024}
+
+    async def run(argv, **_kwargs):
+        tasks = ([{"type": "qmdelsnapshot", "status": "RUNNING"}]
+                 if argv[2] == "/nodes/pve2/tasks" else [])
+        return 0, json.dumps(tasks).encode(), b""
+
+    monkeypatch.setattr(pve_cmds, "_cluster_view", cluster)
+    monkeypatch.setattr(pve_cmds, "_pvesh_json", get)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    assert asyncio.run(pve_cmds._maintenance_blockers("pve1")) == [
+        {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"},
+        {"type": "task", "node": "pve2", "task": "qmdelsnapshot"}]
+    assert asyncio.run(pve_cmds._maintenance_blockers("pve1", local_only=True)) == [
+        {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}]
+
+
+def test_maintenance_blockers_fail_closed_on_unreadable_config(monkeypatch):
+    """An unreadable config is not evidence that the VM is unlocked."""
+    async def cluster(_node):
+        return "pve1", True, []
+
+    async def get(path):
+        return [{"type": "qemu", "vmid": 200, "node": "pve1"}] \
+            if path == "/cluster/resources" else None
+
+    monkeypatch.setattr(pve_cmds, "_cluster_view", cluster)
+    monkeypatch.setattr(pve_cmds, "_pvesh_json", get)
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, []))
+    with pytest.raises(pve_cmds.PveError, match="cannot read qemu 200 config"):
+        asyncio.run(pve_cmds._maintenance_blockers("pve1"))
+
+
+def test_expired_local_vm_lock_is_rechecked_and_unlocked(monkeypatch):
+    """Unlock only the same VM and lock that survived the wait."""
+    lock = {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}
+    calls = []
+
+    async def blockers(_node):
+        return [] if calls else [lock]
+
+    async def run(argv, **_kwargs):
+        calls.append(argv)
+        return 0, b"", b""
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    asyncio.run(pve_cmds._unlock_maintenance_vms("pve1", [lock]))
+    assert calls == [["qm", "unlock", "200"]]
+
+
+def test_expired_lock_cannot_unlock_a_moved_or_changed_vm(monkeypatch):
+    """A changed owner or lock needs a new wait, not an unlock."""
+    lock = {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}
+    calls = []
+
+    async def blockers(_node):
+        return [{**lock, "node": "pve2"}]
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, calls))
+    with pytest.raises(pve_cmds.PveError, match="lock or owner changed"):
+        asyncio.run(pve_cmds._unlock_maintenance_vms("pve1", [lock]))
+    assert calls == []
+
+
+def test_expired_lock_is_not_unlocked_after_preflight_cancel(monkeypatch):
+    """Cancellation during the lock recheck prevents dispatching qm unlock."""
+    lock = {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}
+    calls = []
+
+    async def blockers(_node):
+        return [lock]
+
+    def cancelled():
+        raise pve_cmds.PveError("preflight cancelled")
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, calls))
+    with pytest.raises(pve_cmds.PveError, match="preflight cancelled"):
+        asyncio.run(pve_cmds._unlock_maintenance_vms("pve1", [lock], check=cancelled))
+    assert calls == []
+
+
+def test_maintenance_waits_for_lock_and_continues_when_it_clears(monkeypatch):
+    """A lock that clears naturally is never force-unlocked."""
+    lock = {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}
+    replies = iter([[lock], []])
+    unlocked = []
+
+    async def blockers(_node):
+        return next(replies)
+
+    async def unlock(_node, expired):
+        unlocked.extend(expired)
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_unlock_maintenance_vms", unlock)
+    monkeypatch.setattr(pve_cmds, "_LOCK_POLL_S", 0)
+    asyncio.run(pve_cmds._wait_maintenance_blockers("pve1"))
+    assert unlocked == []
+
+
+def test_maintenance_unlocks_only_after_lock_timeout(monkeypatch):
+    """The same lock must persist through the timeout before unlock."""
+    lock = {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}
+    replies = iter([[lock], [lock], []])
+    clock = iter([0, 0, 3600])
+    unlocked = []
+
+    async def blockers(_node):
+        return next(replies)
+
+    async def unlock(_node, expired):
+        unlocked.extend(expired)
+
+    monkeypatch.setattr(pve_cmds, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_unlock_maintenance_vms", unlock)
+    monkeypatch.setattr(pve_cmds, "_LOCK_POLL_S", 0)
+    asyncio.run(pve_cmds._wait_maintenance_blockers("pve1"))
+    assert unlocked == [lock]
+
+
+def test_later_lock_gets_its_own_hour_after_first_unlock(monkeypatch):
+    """A later lock must not be unlocked early or abort the remaining wait."""
+    first = {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}
+    second = {**first, "vmid": 201}
+    replies = iter([[first], [first, second], [first, second], [second], []])
+    clock = iter([0, 0, 1800, 3600, 5400])
+    unlocked = []
+
+    async def blockers(_node):
+        return next(replies)
+
+    async def unlock(_node, expired):
+        unlocked.append(expired)
+
+    monkeypatch.setattr(pve_cmds, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_unlock_maintenance_vms", unlock)
+    monkeypatch.setattr(pve_cmds, "_LOCK_POLL_S", 0)
+    asyncio.run(pve_cmds._wait_maintenance_blockers("pve1"))
+    assert unlocked == [[first], [second]]
+
+
+def test_preflight_leaves_remote_unlock_to_its_own_node(monkeypatch):
+    """Each agent checks and unlocks its own VMs, not remote ones."""
+    local = {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 200, "lock": "backup"}
+    replies = iter([[local], [local], []])
+    clock = iter([0, 0, 3600])
+    unlocked = []
+
+    async def blockers(_node, *, local_only):
+        assert local_only is True
+        return next(replies)
+
+    async def unlock(_node, expired, *, check):
+        check()
+        unlocked.extend(expired)
+
+    monkeypatch.setattr(pve_cmds, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_unlock_maintenance_vms", unlock)
+    monkeypatch.setattr(pve_cmds, "_LOCK_POLL_S", 0)
+    asyncio.run(pve_cmds._wait_maintenance_blockers("pve1", check=lambda: None,
+                                                   local_unlock_only=True))
+    assert unlocked == [local]
+
+
+def test_preflight_returns_immediately_and_tracks_the_request(monkeypatch):
+    """The hub can poll the same preflight while its lock wait runs."""
+    monkeypatch.setattr(pve_cmds, "_preflight_task", None)
+    monkeypatch.setattr(pve_cmds, "_preflight_id", "")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    request_id = "1" * 32
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def wait(_node, _cluster, _nodes):
+            await release.wait()
+
+        async def topology():
+            return "pve1", True
+
+        async def cluster_view(_node):
+            return "pve1", True, ["pve2"]
+
+        async def cluster_info():
+            return {"name": "lab", "node": "pve1", "nodes": 2}
+
+        monkeypatch.setattr(pve_cmds, "_run_maintenance_preflight", wait)
+        monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
+        monkeypatch.setattr(pve_cmds, "_cluster_view", cluster_view)
+        monkeypatch.setattr(pve_cmds, "cluster_info", cluster_info)
+        start = await pve_cmds.node_maintenance(f"preflight-start:{request_id}")
+        assert start == {"status": "SUCCESS", "preflight": "running",
+                         "node": "pve1", "cluster": "lab", "nodes": ["pve1", "pve2"]}
+        wrong = await pve_cmds.node_maintenance(f"preflight-status:{'2' * 32}")
+        assert wrong["status"] == "ERROR"
+        release.set()
+        await pve_cmds._preflight_task
+        ready = await pve_cmds.node_maintenance(f"preflight-status:{request_id}")
+        assert ready == {**start, "preflight": "ready"}
+
+    asyncio.run(scenario())
+
+
+def test_preflight_unlock_needs_an_expired_lock_and_fresh_grant(monkeypatch):
+    """A hub grant is accepted only while the preflight is waiting to unlock."""
+    monkeypatch.setattr(pve_cmds, "_preflight_task", None)
+    monkeypatch.setattr(pve_cmds, "_preflight_id", "")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_preflight_unlock_pending", False)
+    monkeypatch.setattr(pve_cmds, "_preflight_unlock_granted", False)
+    request_id = "1" * 32
+
+    async def topology():
+        return "pve1", True
+
+    async def cluster_view(_node):
+        return "pve1", True, ["pve2"]
+
+    async def cluster_info():
+        return {"name": "lab", "node": "pve1", "nodes": 2}
+
+    async def wait(_node, _cluster, _nodes):
+        await pve_cmds._await_preflight_unlock()
+
+    async def scenario():
+        monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
+        monkeypatch.setattr(pve_cmds, "_cluster_view", cluster_view)
+        monkeypatch.setattr(pve_cmds, "cluster_info", cluster_info)
+        monkeypatch.setattr(pve_cmds, "_run_maintenance_preflight", wait)
+        await pve_cmds.node_maintenance(f"preflight-start:{request_id}")
+        early = await pve_cmds.node_maintenance(f"preflight-unlock:{request_id}")
+        assert early["status"] == "ERROR"
+        await asyncio.sleep(0)
+        pending = await pve_cmds.node_maintenance(f"preflight-status:{request_id}")
+        assert pending["preflight"] == "unlock-required"
+        granted = await pve_cmds.node_maintenance(f"preflight-unlock:{request_id}")
+        assert granted["status"] == "SUCCESS"
+        await pve_cmds._preflight_task
+        ready = await pve_cmds.node_maintenance(f"preflight-status:{request_id}")
+        assert ready["preflight"] == "ready"
+
+    asyncio.run(scenario())
+
+
+def test_preflight_checks_coordinator_lease_before_unlock(monkeypatch):
+    """An abandoned preflight must not unlock after the coordinator goes away."""
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_preflight_heartbeat", 0.0)
+    monkeypatch.setattr(pve_cmds, "time", types.SimpleNamespace(monotonic=lambda: 91.0))
+    with pytest.raises(pve_cmds.PveError, match="coordinator disconnected"):
+        pve_cmds._check_preflight_lease()
+
+
+def test_enable_refuses_new_locks_after_preflight(monkeypatch):
+    """A lock appearing after the wait prevents maintenance from starting."""
+    request_id = "1" * 32
+    monkeypatch.setattr(pve_cmds, "_preflight_id", request_id)
+    monkeypatch.setattr(pve_cmds, "_preflight_node", "pve1")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_check_preflight_lease", lambda: None)
+    calls = []
+
+    async def blockers(_node):
+        return [{"type": "lock", "node": "pve2", "kind": "qemu", "vmid": 201, "lock": "backup"}]
+
+    async def scenario():
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        monkeypatch.setattr(pve_cmds, "_preflight_task", task)
+        monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+        monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, calls))
+        return await pve_cmds.node_maintenance(f"enable-preflight:{request_id}")
+
+    result = asyncio.run(scenario())
+    assert result["status"] == "ERROR" and "blockers appeared" in result["message"]
+    assert calls == []
+
+
+def test_preflight_enable_checks_locks_during_drain(monkeypatch, tmp_path):
+    """A preflight-enabled drain must check for blockers that arrive later."""
+    request_id = "1" * 32
+    monkeypatch.setattr(pve_cmds, "_preflight_id", request_id)
+    monkeypatch.setattr(pve_cmds, "_preflight_node", "pve1")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_check_preflight_lease", lambda: None)
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_load_task_intent", lambda: None)
+    monkeypatch.setattr(pve_cmds, "_drain_task", None)
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    calls = []
+
+    async def blockers(_node):
+        return []
+
+    async def topology():
+        return "pve1", True
+
+    async def ha(_node):
+        return {"node_status": {"pve1": "maintenance"}}, [], set()
+
+    async def no_guests(*_args):
+        return []
+
+    async def no_recovery():
+        return None
+
+    async def drain(_node, _clustered, _managed, **kwargs):
+        calls.append(kwargs)
+
+    async def scenario():
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        monkeypatch.setattr(pve_cmds, "_preflight_task", task)
+        result = await pve_cmds.node_maintenance(f"enable-preflight:{request_id}")
+        await pve_cmds._drain_task
+        return result
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha)
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", no_guests)
+    monkeypatch.setattr(pve_cmds, "_running_guests", no_guests)
+    monkeypatch.setattr(pve_cmds, "_ha_recovery_blocker", no_recovery)
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, []))
+    monkeypatch.setattr(pve_cmds, "_drain_node", drain)
+    assert asyncio.run(scenario())["status"] == "SUCCESS"
+    assert calls == [{"check_locks": True, "require_maintenance": True}]
+
+
+def test_unresolved_ha_shutdown_is_not_restarted(monkeypatch, tmp_path):
+    """An uncertain HA shutdown remains recorded rather than being restarted."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    records = [{"vmid": 200, "kind": "qemu", "ha_phase": "stop_pending"}]
+    pve_cmds._save_shutdown(records)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run({}, calls))
+    started, failures = asyncio.run(pve_cmds._restart_shutdown_guests())
+    assert started == [] and failures
+    assert calls == [] and pve_cmds._load_shutdown() == records
+
+
+def test_ha_restart_is_left_to_proxmox(monkeypatch, tmp_path):
+    """Maintenance exit leaves HA to restart and rebalance its own guest."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    pve_cmds._save_shutdown([{"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}])
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _restart_run(calls, statuses={200: "running"}))
+    started, failures = asyncio.run(pve_cmds._restart_shutdown_guests())
+    assert started == [] and failures == []
+    assert calls == []
     assert pve_cmds._load_shutdown() == []
 
 
-def test_drain_shuts_down_mapped_only_vm_when_migration_fails(monkeypatch, tmp_path):
-    """If migration of a mapped-only VM fails, the existing shutdown fallback runs."""
+def test_drain_shuts_down_mapped_pci_vm_without_migration(monkeypatch, tmp_path):
+    """A mapped PCI device is shut down without a migration attempt."""
+    calls = _one_vm_drain(monkeypatch, tmp_path,
+                          "memory: 2048\nhostpci0: mapping=gpu-a,pcie=1\n")
+    assert not any(c[:2] == ["qm", "migrate"] for c in calls)
+    assert ["qm", "shutdown", "200", "--timeout", "120"] in calls
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
+
+
+def test_drain_force_stops_mapped_pci_after_shutdown_fails(monkeypatch, tmp_path):
+    """A mapped PCI VM is force-stopped only after graceful shutdown fails."""
     calls = _one_vm_drain(monkeypatch, tmp_path,
                           "memory: 2048\nhostpci0: mapping=gpu-a,pcie=1\n",
-                          failing=[("qm", "migrate")])
-    assert ["qm", "migrate", "200", "pve2", "--online"] in calls
+                          failing=[("qm", "shutdown")])
+    assert not any(c[:2] == ["qm", "migrate"] for c in calls)
     assert ["qm", "shutdown", "200", "--timeout", "120"] in calls
+    assert ["qm", "stop", "200"] in calls
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
+
+
+def test_non_pci_vm_is_not_forced_off_after_shutdown_failure(monkeypatch, tmp_path):
+    """Force-off approval applies only to PCI-attached VMs."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    calls = []
+
+    async def vm_text(_vmid, _kind):
+        return "memory: 2048\n"
+
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", vm_text)
+    monkeypatch.setattr(pve_cmds, "_run", _qemu_drain_run(
+        calls, [{"vmid": 200, "status": "running"}],
+        failing=[("qm", "migrate"), ("qm", "shutdown")]))
+    with pytest.raises(pve_cmds.PveError, match="force-off not approved"):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set()))
+    assert ["qm", "shutdown", "200", "--timeout", "120"] in calls
+    assert not any(c[:2] == ["qm", "stop"] for c in calls)
     assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
 
 
@@ -308,11 +863,11 @@ def test_vm_config_text_and_passthrough_ignore_snapshot_and_pending(monkeypatch,
                         raising=False)
     text = asyncio.run(pve_cmds._vm_config_text(200, "qemu"))
     assert "hostpci" not in text and "memory: 2048" in text
-    assert pve_cmds._has_raw_pci_passthrough(content) is False
-    assert pve_cmds._has_raw_pci_passthrough("hostpci0: 0000:03:00.0\n") is True
-    assert pve_cmds._has_raw_pci_passthrough("hostpci0: mapping=gpu-a\n") is False
-    assert pve_cmds._has_raw_pci_passthrough("hostpci0:  mapping=gpu-a\n") is False
-    assert pve_cmds._has_raw_pci_passthrough(
+    assert pve_cmds._has_pci_passthrough(content) is False
+    assert pve_cmds._has_pci_passthrough("hostpci0: 0000:03:00.0\n") is True
+    assert pve_cmds._has_pci_passthrough("hostpci0: mapping=gpu-a\n") is True
+    assert pve_cmds._has_pci_passthrough("hostpci0:  mapping=gpu-a\n") is True
+    assert pve_cmds._has_pci_passthrough(
         "hostpci0: mapping=gpu-a\nhostpci1: 0000:03:00.0\n") is True
 
 

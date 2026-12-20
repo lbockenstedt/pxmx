@@ -97,13 +97,14 @@ def test_non_string_read_is_reported_as_empty():
 def test_existing_features_are_kept_and_not_duplicated_by_the_helper():
     check, _ = _check(features=["usb-check"])
     r = _reply(check, lambda: BOOT)
-    assert r["features"] == ["usb-check", "maintenance", "reboot-boot-id"], r
+    assert r["features"] == ["usb-check", "maintenance", "reboot-boot-id",
+                             "maintenance-preflight-v1"], r
 
 
 def test_missing_feature_list_still_gets_the_maintenance_and_boot_id_features():
     check, _ = _check(features=None)
     r = _reply(check, lambda: BOOT)
-    assert r["features"] == ["maintenance", "reboot-boot-id"], r
+    assert r["features"] == ["maintenance", "reboot-boot-id", "maintenance-preflight-v1"], r
 
 
 def test_cluster_info_is_added_only_when_present():
@@ -175,7 +176,8 @@ def test_repeated_features_are_deduplicated_and_existing_order_kept():
     # check_updates already supplies maintenance and reboot-boot-id, plus a repeat of its own.
     check, _ = _check(features=["maintenance", "usb-check", "reboot-boot-id", "usb-check"])
     r = _reply(check, lambda: BOOT)
-    assert r["features"] == ["maintenance", "usb-check", "reboot-boot-id"], r
+    assert r["features"] == ["maintenance", "usb-check", "reboot-boot-id",
+                             "maintenance-preflight-v1"], r
 
 
 MALFORMED_BOOT_IDS = [

@@ -593,7 +593,8 @@ async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, c
     # Keep the existing features in order, drop repeats, and add ours once.
     # Standalone hosts too: maintenance shuts guests down before a reboot.
     result["features"] = list(dict.fromkeys(
-        list(result.get("features") or []) + ["maintenance", "reboot-boot-id"]))
+        list(result.get("features") or []) + ["maintenance", "reboot-boot-id",
+                                               "maintenance-preflight-v1"]))
     boot = ""
     try:
         raw = await asyncio.to_thread(read_boot_id)
