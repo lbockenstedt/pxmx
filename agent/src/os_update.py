@@ -327,6 +327,7 @@ def _configure_dpkg(deadline: float | None = None) -> subprocess.CompletedProces
         if remaining <= 0:
             raise subprocess.TimeoutExpired("dpkg --configure -a", APPLY_TIMEOUT_S)
         result = _run(_privileged("configure"), remaining)
+        # Debian dpkg emits its lock description, not APT's lock-path diagnostic.
         busy = re.search(r"^dpkg: error: dpkg (?:frontend|database) lock (?:is|was) "
                          r"locked by [^\r\n]+ process\b",
                          result.stderr or "", re.IGNORECASE | re.MULTILINE)
