@@ -1143,6 +1143,7 @@ async def _maintenance_blockers(node: str, *, local_only: bool = False) -> List[
             if not isinstance(task, dict) or not isinstance(task.get("type"), str) \
                     or not isinstance(task.get("status"), str):
                 raise PveError(f"malformed active task on {owner}")
+            # The active task list uses "RUNNING"; individual task status uses "running".
             if task["status"] == "RUNNING" and task["type"] in (
                 "vzdump", "qmdelsnapshot", "vzdelsnapshot"
             ):
