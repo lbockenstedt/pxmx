@@ -92,6 +92,7 @@ APPLY_TIMEOUT_S = 3600      # a PVE dist-upgrade on a slow mirror genuinely take
 # report a timeout instead of the queue it was politely sitting in.
 _CHECK_LOCK_TIMEOUT_S = 120
 _APPLY_LOCK_TIMEOUT_S = 600
+_DPKG_PENDING = "dpkg has unfinished work"
 
 
 def _lock_flags(timeout_s: int) -> List[str]:
@@ -150,6 +151,9 @@ def _privileged(action: str, args: Optional[List[str]] = None) -> List[str]:
                          *_lock_flags(_APPLY_LOCK_TIMEOUT_S)],
         "upgrade-only": ["apt-get", "install", "--only-upgrade", "-y", *_APT_CONF,
                          *_lock_flags(_APPLY_LOCK_TIMEOUT_S)],
+        # Lock diagnostics must use a predictable locale for the retry check.
+        "configure": ["env", "LC_ALL=C", "dpkg", "--force-confdef", "--force-confold",
+                      "--configure", "-a"],
         "reboot": ["shutdown", "-r", "+1", "LM: operator-approved reboot"],
     }
     return direct[action] + args
@@ -169,7 +173,7 @@ def _privilege_blocker() -> str:
 def _run(argv: List[str], timeout: float) -> subprocess.CompletedProcess:
     """Run a command with captured text output, a timeout, and the non-interactive apt env."""
     # Capture stdout/stderr as text and apply the apt env.
-    return subprocess.run(argv, capture_output=True, text=True,
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                           timeout=timeout, env=_APT_ENV)
 
 
@@ -295,13 +299,40 @@ def _dpkg_blocker() -> str:
     """Numeric dpkg journal entries mean an active or interrupted transaction."""
     try:
         if any(name.isdecimal() for name in os.listdir("/var/lib/dpkg/updates")):
-            return ("dpkg has unfinished work; wait for active package jobs, then recheck. "
-                    "If still blocked, have the host administrator review dpkg --audit "
-                    "before completing configuration in a maintenance window")
+            return _DPKG_PENDING
     except OSError as exc:
         logger.warning("Cannot inspect dpkg journal: %s", exc)
         return "cannot inspect dpkg journal; check /var/lib/dpkg/updates and its permissions before retrying"
     return ""
+
+
+def _supports_dpkg_configure() -> bool:
+    """Check for the fixed recovery action without changing package state."""
+    if _is_root():
+        return True
+    result = _run([HELPER, "supports-configure"], 30)
+    if result.returncode == 0 and result.stdout.strip() == "dpkg-configure-v1":
+        return True
+    if result.returncode == 2 and "usage: lm-os-update" in (result.stderr or ""):
+        return False
+    raise RuntimeError(f"cannot check OS update helper: {(result.stderr or '').strip()[-300:]}")
+
+
+def _configure_dpkg(deadline: float | None = None) -> subprocess.CompletedProcess:
+    """Finish interrupted configuration, waiting only for a recognized dpkg lock."""
+    started = time.monotonic()
+    deadline = deadline if deadline is not None else started + APPLY_TIMEOUT_S
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("dpkg --configure -a", APPLY_TIMEOUT_S)
+        result = _run(_privileged("configure"), remaining)
+        busy = re.search(r"^dpkg: error: dpkg (?:frontend|database) lock (?:is|was) "
+                         r"locked by [^\r\n]+ process\b",
+                         result.stderr or "", re.IGNORECASE | re.MULTILINE)
+        if not result.returncode or not busy or time.monotonic() - started >= _APPLY_LOCK_TIMEOUT_S:
+            return result
+        time.sleep(5)
 
 
 def check_updates(refresh: bool = True) -> Dict[str, Any]:
@@ -330,8 +361,22 @@ def check_updates(refresh: bool = True) -> Dict[str, Any]:
             warnings.append(f"apt-get update timed out after {CHECK_TIMEOUT_S}s")
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"apt-get update failed: {exc}")
-    apply_blocker = blocker or _dpkg_blocker()
-    if not apply_blocker and warnings:
+    refresh_failed = bool(warnings)
+    helper_needs_upgrade = False
+    journal_blocker = _dpkg_blocker() if not blocker else ""
+    if journal_blocker == _DPKG_PENDING:
+        try:
+            if _supports_dpkg_configure():
+                warnings.append("unfinished dpkg configuration will be resumed when patching")
+                journal_blocker = ""
+            else:
+                helper_needs_upgrade = True
+                blocker = ("OS update helper needs an upgrade to repair interrupted packages; "
+                           "use Fix access with a root or sudo login")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            blocker = f"cannot check OS update helper: {exc}"
+    apply_blocker = blocker or journal_blocker
+    if not apply_blocker and refresh_failed:
         hint = _apt_failure_hint(warnings[0])
         if not hint and "/var/lib/apt/lists/lock" in warnings[0]:
             hint = " — APT lists are locked; wait for the other package job to finish"
@@ -348,6 +393,7 @@ def check_updates(refresh: bool = True) -> Dict[str, Any]:
                 "message": f"listing upgradable packages failed: {exc}",
                 "packages": [], "count": 0, "reboot_required": _reboot_required(),
                 "warnings": warnings, "apply_blocker": apply_blocker or "package listing failed",
+                "helper_needs_upgrade": helper_needs_upgrade,
                 "features": features if blocker else [f for f in features if f != "fix_access"]}
     # Count security updates and return the full result plus the CVE inventory.
     sec = sum(1 for p in pkgs if p.get("security"))
@@ -356,6 +402,7 @@ def check_updates(refresh: bool = True) -> Dict[str, Any]:
             "security_count": sec, "other_count": len(pkgs) - sec,
             "reboot_required": _reboot_required(), "warnings": warnings,
             "features": features, "apply_blocker": apply_blocker,
+            "helper_needs_upgrade": helper_needs_upgrade,
             "os": os_release(), "installed": installed_packages()}
 
 
@@ -402,7 +449,7 @@ def apply_updates(packages: Optional[List[str]] = None) -> Dict[str, Any]:
                 "message": (before.get("apply_blocker") or before.get("message")
                             or before.get("reason") or "package preflight failed"),
                 "reboot_required": _reboot_required()}
-    # Selective mode: upgrade only names that are still pending.
+    # Selective mode: avoid even recovery when there is no requested work.
     if packages is not None:
         pending = {p.get("package") for p in before.get("packages") or []}
         selected = [p for p in dict.fromkeys(names) if p in pending]
@@ -414,13 +461,64 @@ def apply_updates(packages: Optional[List[str]] = None) -> Dict[str, Any]:
                     "skipped": skipped, "remaining": int(before.get("count") or 0),
                     "reboot_required": _reboot_required(),
                     "message": "none of the selected packages are still pending"}
-        argv = _privileged("upgrade-only", selected)
-    # Full mode: dist-upgrade everything.
-    else:
-        argv = _privileged("dist-upgrade")
+    # Older root-owned helpers retain their previous behavior until Fix access upgrades them.
+    recovery_output = ""
+    helper_warning = ""
+    deadline = time.monotonic() + APPLY_TIMEOUT_S
+    try:
+        if not _supports_dpkg_configure():
+            helper_warning = ("\nWarning: the installed OS update helper cannot repair interrupted "
+                              "packages; upgrade it using Fix access or the installer.\n")
+            logger.warning("%s", helper_warning.strip())
+        else:
+            recovery = _configure_dpkg(deadline)
+            recovery_output = (recovery.stdout or "") + (recovery.stderr or "")
+            if recovery.returncode:
+                return {"status": "ERROR", "eligible": True, "returncode": recovery.returncode,
+                        "message": f"dpkg configuration failed: {recovery_output.strip()[-300:]}",
+                        "output": recovery_output[-4000:], "reboot_required": _reboot_required()}
+            journal_blocker = _dpkg_blocker()
+            if journal_blocker:
+                return {"status": "ERROR", "eligible": True,
+                        "message": f"dpkg configuration could not be verified: {journal_blocker}",
+                        "reboot_required": _reboot_required()}
+            # Configuration can finish an already-unpacked selected package.
+            refreshed = check_updates(refresh=False)
+            if (refreshed.get("apply_blocker") or refreshed.get("status") != "SUCCESS"
+                    or not refreshed.get("eligible")):
+                return {"status": "ERROR", "eligible": True,
+                        "message": refreshed.get("apply_blocker") or refreshed.get("message")
+                                   or "could not verify packages after dpkg configuration",
+                        "reboot_required": _reboot_required()}
+            if packages is not None:
+                pending = {p.get("package") for p in refreshed.get("packages") or []}
+                selected = [p for p in dict.fromkeys(names) if p in pending]
+                skipped = [p for p in dict.fromkeys(names) if p not in pending]
+                if not selected:
+                    return {"status": "SUCCESS", "eligible": True, "flavor": cap["flavor"],
+                            "mode": "packages", "applied": max(0, int(before["count"]) -
+                                                                int(refreshed["count"])),
+                            "packages_applied": [], "skipped": skipped,
+                            "remaining": int(refreshed["count"]), "output": recovery_output[-4000:],
+                            "reboot_required": _reboot_required(),
+                            "message": "none of the selected packages are still pending"}
+    except subprocess.TimeoutExpired:
+        return {"status": "ERROR", "eligible": True,
+                "message": "dpkg configuration timed out; the host may be mid-configuration; "
+                           "check it before retrying",
+                "reboot_required": _reboot_required()}
+    except (OSError, RuntimeError) as exc:
+        return {"status": "ERROR", "eligible": True, "message": str(exc),
+                "reboot_required": _reboot_required()}
+    argv = _privileged("upgrade-only", selected) if packages is not None else _privileged("dist-upgrade")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {"status": "ERROR", "eligible": True,
+                "message": "dpkg recovery exhausted the update time limit; upgrade was not started",
+                "reboot_required": _reboot_required()}
     # Run the upgrade; a timeout or launch failure is reported, never retried.
     try:
-        r = _run(argv, APPLY_TIMEOUT_S)
+        r = _run(argv, remaining)
     except subprocess.TimeoutExpired:
         return {"status": "ERROR", "eligible": True,
                 "message": f"upgrade exceeded {APPLY_TIMEOUT_S}s — the host may be "
@@ -431,7 +529,8 @@ def apply_updates(packages: Optional[List[str]] = None) -> Dict[str, Any]:
                 "reboot_required": _reboot_required()}
     # Re-list (no refresh) to count what was applied.
     after = check_updates(refresh=False)
-    verified = after.get("status") == "SUCCESS" and after.get("eligible") and not after.get("apply_blocker")
+    verified = (after.get("status") == "SUCCESS" and after.get("eligible")
+                and not after.get("apply_blocker") and not _dpkg_blocker())
     if not verified and not r.returncode:
         return {"status": "ERROR", "eligible": True, "reboot_required": _reboot_required(),
                 "message": "upgrade completed but remaining updates could not be verified; recheck before retrying"}
@@ -451,7 +550,8 @@ def apply_updates(packages: Optional[List[str]] = None) -> Dict[str, Any]:
                     if verified else None),
         "remaining": after.get("count") if verified else None,
         "reboot_required": _reboot_required(),
-        "output": ((r.stdout or "") + (r.stderr or ""))[-4000:],
+        "output": ((recovery_output + (r.stdout or "") + (r.stderr or ""))
+                   [-4000 + len(helper_warning):] + helper_warning),
         "message": "" if ok else f"{step} exited {r.returncode}: "
                                  f"{(r.stderr or '').strip()[-300:]}"
                                  f"{_apt_failure_hint(r.stderr)}",
@@ -587,7 +687,11 @@ def fix_access(username: str, password: str) -> Dict[str, Any]:
     """
     # Already unblocked: nothing to do.
     if not _privilege_blocker():
-        return {"status": "SUCCESS", "message": "updates are already enabled on this node"}
+        try:
+            if _supports_dpkg_configure():
+                return {"status": "SUCCESS", "message": "updates are already enabled on this node"}
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Cannot check installed OS update helper before reinstall: %s", exc)
     # Default to root; validate the user name and require a password.
     username = (username or "root").strip()
     if not _USER_RE.match(username):
@@ -627,6 +731,11 @@ def fix_access(username: str, password: str) -> Dict[str, Any]:
         return {"status": "ERROR",
                 "message": "helper installed but sudo still refuses it — check "
                            f"{SUDOERS_FILE} on the node"}
+    try:
+        if not _supports_dpkg_configure():
+            return {"status": "ERROR", "message": "installed helper does not support dpkg recovery"}
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return {"status": "ERROR", "message": f"could not verify installed helper: {exc}"}
     # Log and report success.
     logger.warning("os-update: helper + sudoers installed via %s", username)
     return {"status": "SUCCESS", "message": f"updates enabled (installed via {username})"}
