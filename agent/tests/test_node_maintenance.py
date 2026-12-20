@@ -82,6 +82,76 @@ def test_maintenance_enable_reports_ha_guests_still_on_the_node(monkeypatch):
     assert r["maintenance"] is True and r["ha_guests"] == ["vm:100"] and r["local_guests"] == []
 
 
+@pytest.mark.parametrize("kind,ha_kind", [("qemu", "vm"), ("lxc", "ct")])
+@pytest.mark.parametrize("active", [False, True])
+def test_status_counts_running_ha_guests_even_when_ha_reports_inactive(
+        monkeypatch, tmp_path, kind, ha_kind, active):
+    """A running HA guest cannot disappear from both drain status lists."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_task", None)
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+
+    async def topology():
+        return "pve1", True
+
+    async def ha(_node):
+        return ({"node_status": {"pve1": "maintenance"}},
+                [f"{ha_kind}:200"] if active else [], {200})
+
+    async def guests(_node):
+        return [f"{kind}:200"]
+
+    async def no_recovery():
+        return None
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha)
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", guests)
+    monkeypatch.setattr(pve_cmds, "_ha_recovery_blocker", no_recovery)
+    result = asyncio.run(pve_cmds.node_maintenance("status"))
+    assert result["ha_guests"] == ([f"{ha_kind}:200"] if active else [])
+    assert result["local_guests"] == ([] if active else [f"{kind}:200"])
+
+
+def test_status_reports_drain_failure_that_finishes_during_status_read(monkeypatch, tmp_path):
+    """A drain failing during an awaited status read cannot be reported as complete."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+
+    async def topology():
+        return "pve1", True
+
+    async def guests(_node):
+        return []
+
+    async def no_recovery():
+        return None
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def drain():
+            await release.wait()
+            raise pve_cmds.PveError("drain failed")
+
+        async def ha(_node):
+            release.set()
+            await asyncio.sleep(0)
+            return {"node_status": {"pve1": "maintenance"}}, [], set()
+
+        monkeypatch.setattr(pve_cmds, "_drain_task", asyncio.create_task(drain()))
+        monkeypatch.setattr(pve_cmds, "_ha_state", ha)
+        await asyncio.sleep(0)
+        return await pve_cmds.node_maintenance("status")
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", guests)
+    monkeypatch.setattr(pve_cmds, "_ha_recovery_blocker", no_recovery)
+    result = asyncio.run(scenario())
+    assert result["status"] == "ERROR"
+    assert "drain failed" in result["message"]
+
+
 def test_maintenance_failure_and_bad_action(monkeypatch):
     calls = []
     monkeypatch.setattr(pve_cmds, "_run", _fake_run({

@@ -1888,8 +1888,12 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
             _drain_task = None
             _drain_abort = False
             restarted, start_failures = await _restart_shutdown_guests()
+        local = [] if action == "disable" else [
+            f"{k}:{v}" for v, k in await _running_guests(node, set())
+            if v not in managed or f"{'vm' if k == 'qemu' else 'ct'}:{v}" not in ha_here]
+        failure = _drain_failure() or failure
+        aborted = aborted or _drain_abort or _drain_was_aborted()
         draining = _drain_active()
-        local = [] if action == "disable" else [f"{k}:{v}" for v, k in await _running_guests(node, managed)]
         maint = ((ms.get("node_status") or {}).get(node) == "maintenance") if clustered else (
             action == "enable" or bool(await asyncio.to_thread(_load_shutdown)))
     except Exception as e:  # noqa: BLE001
