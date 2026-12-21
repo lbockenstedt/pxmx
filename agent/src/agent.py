@@ -561,7 +561,8 @@ def _looks_like_boot_id(value: str) -> bool:
     return str(parsed) == value.lower()
 
 
-async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, cluster_info) -> Dict[str, Any]:
+async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, cluster_info,
+                                maintenance_status=None) -> Dict[str, Any]:
     """Build the OS_UPDATE_CHECK reply: the update list, cluster info, the maintenance feature,
     and this kernel's boot ID so the hub can confirm that a reboot really happened.
 
@@ -569,17 +570,26 @@ async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, c
     warning, so a new hub refuses to verify a reboot rather than mistaking the failure for an
     old agent. The ``reboot-boot-id`` feature is advertised either way. Any other exception is
     a bug and propagates to the dispatcher's error handler. The three callables are injected
-    so tests can pass harmless fakes."""
+    so tests can pass harmless fakes. ``maintenance_status`` is an optional provider; when it is
+    given, its ``'status'`` read is attached on a clustered host and ``maintenance-safety-v1`` is
+    advertised. A PveError from it is reported in place of the status, so the inventory still arrives."""
     # The update check and the boot-ID read are blocking file/command work: run them off the loop.
     result = await asyncio.to_thread(check_updates, refresh)
     cluster = await cluster_info()
     if cluster:
         result["pve_cluster"] = cluster
+    new_features = ["maintenance", "reboot-boot-id", "maintenance-preflight-v1"]
+    if maintenance_status is not None:
+        # Advertised only with the provider, so a reply without one keeps the old feature contract.
+        new_features.append("maintenance-safety-v1")
+        if cluster:
+            try:
+                result["maintenance_status"] = await maintenance_status("status")
+            except pve_cmds.PveError as exc:
+                result["maintenance_status"] = {"status": "ERROR", "message": str(exc)}
     # Keep the existing features in order, drop repeats, and add ours once.
     # Standalone hosts too: maintenance shuts guests down before a reboot.
-    result["features"] = list(dict.fromkeys(
-        list(result.get("features") or []) + ["maintenance", "reboot-boot-id",
-                                               "maintenance-preflight-v1"]))
+    result["features"] = list(dict.fromkeys(list(result.get("features") or []) + new_features))
     boot = ""
     try:
         raw = await asyncio.to_thread(read_boot_id)
@@ -594,6 +604,13 @@ async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, c
             boot = ""
     result["boot_id"] = boot
     return result
+
+
+# Commands whose completion changes what telemetry reports. Once each one's response is sent,
+# the telemetry loop is woken so the change reaches the hub without waiting for the next tick.
+_TELEMETRY_WAKE_CMDS = frozenset({
+    "OS_UPDATE_APPLY", "OS_UPDATE_APPLY_PACKAGES", "OS_MAINTENANCE",
+    "PXMX_NODE_MAINTENANCE", "PXMX_NODE_REBOOT", "OS_REBOOT"})
 
 
 class ProxmoxAgent:
@@ -678,6 +695,9 @@ class ProxmoxAgent:
         self._cluster_resolved: bool = False
         self._cluster_name_ts: float = 0.0
         self._cluster_name_ttl: float = 300.0
+        # Set when a maintenance/OS/reboot command has been answered, so the one telemetry loop
+        # refreshes now instead of waiting out its interval. Cleared at the start of each pass.
+        self._telemetry_wakeup = asyncio.Event()
         # 5s TTL memo for /cluster/resources: the telemetry loop calls
         # get_vm_list() and get_node_stats() back-to-back every ~60s, and BOTH
         # issued a separate pvesh /cluster/resources round-trip — doubling the
@@ -2921,7 +2941,8 @@ class ProxmoxAgent:
                                     bool((data or {}).get("refresh", True)),
                                     check_updates=os_update.check_updates,
                                     read_boot_id=usb_diagnostics.boot_id,
-                                    cluster_info=pve_cmds.cluster_info)
+                                    cluster_info=pve_cmds.cluster_info,
+                                    maintenance_status=pve_cmds.node_maintenance)
                             # Install selected packages.
                             elif cmd_type == "OS_UPDATE_APPLY_PACKAGES":
                                 result = await asyncio.to_thread(
@@ -3442,7 +3463,7 @@ class ProxmoxAgent:
                     # Stop progress pings and send the reply.
                     if _prog_task is not None:
                         _prog_task.cancel()
-                    await websocket.send(encode_frame(self.signer, resp))
+                    await self._send_command_reply(websocket, cmd_type, encode_frame(self.signer, resp))
 
             finally:
                 # Socket closed: stop the background loops.
@@ -3493,6 +3514,8 @@ class ProxmoxAgent:
         # Loop until cancelled; each pass sends one frame.
         while True:
             try:
+                # Clear a wake left by an earlier command, so only a completion after this point shortens the next wait.
+                self._telemetry_wakeup.clear()
                 # Start time of this pass.
                 _body_t0 = time.time()
                 # Resolve cluster name on startup, then re-check every TTL — a host
@@ -3901,12 +3924,33 @@ class ProxmoxAgent:
                     (self._last_phase_ms or {})["body_ms"] = int((self._last_tick_done_ts - _body_t0) * 1000)
                 except Exception:  # noqa: BLE001 — diagnostics only
                     pass
-                # Wait for the next pass.
-                await asyncio.sleep(interval)
+                # Wait for the next pass, or for a command completion that wakes the loop early.
+                await self._wait_for_telemetry_tick(interval)
             # Any error: log and retry in 10 seconds.
             except Exception as e:
                 logger.error(f"Telemetry push failed: {e}")
                 await asyncio.sleep(10)
+
+    async def _send_command_reply(self, websocket, cmd_type: str, frame) -> None:
+        """Send one encoded command reply, then wake telemetry when ``cmd_type`` changed what it reports.
+
+        The wake runs even when the send fails: the command already ran on this host, so the next
+        telemetry pass must show it. Ordinary requests and read-only checks never wake the loop."""
+        try:
+            await websocket.send(frame)
+        finally:
+            if cmd_type in _TELEMETRY_WAKE_CMDS:
+                self._telemetry_wakeup.set()
+
+    async def _wait_for_telemetry_tick(self, interval: float) -> None:
+        """Wait up to ``interval`` seconds for the next telemetry pass.
+
+        A command completion sets ``_telemetry_wakeup`` and ends the wait early. Only the timeout
+        is the normal scheduled tick; cancellation propagates so a reconnect can tear the loop down."""
+        try:
+            await asyncio.wait_for(self._telemetry_wakeup.wait(), timeout=interval)
+        except TimeoutError:
+            pass
 
     def _cs_telemetry_body(self, vms_resp: Dict[str, Any],
                            nodes_resp: Dict[str, Any],

@@ -410,9 +410,10 @@ def test_drain_with_an_online_peer_migrates(monkeypatch):
 
 
 def test_unreadable_second_topology_moves_and_shuts_nothing(monkeypatch):
-    # enable reads the topology fine (topology + name check), then the drain's own read fails.
+    # enable reads the topology fine (topology + name check, plus the non-target peer check before the
+    # ha-manager change), then the drain's own read fails.
     # The drain stops before any guest is migrated or shut down, and the failure is recorded.
-    outputs = {"/cluster/status": _Seq([(0, PEERS_OK), (0, PEERS_OK), (1, "")]),
+    outputs = {"/cluster/status": _Seq([(0, PEERS_OK), (0, PEERS_OK), (0, PEERS_OK), (1, "")]),
                "/cluster/ha/status/manager_status": VALID_HA,
                "/nodes/pve1/qemu": (0, GUESTS_200), "/nodes/pve1/lxc": (0, [])}
     calls = []
@@ -523,3 +524,322 @@ def test_clustered_status_has_no_marker_and_reports_ct_guests(monkeypatch):
     assert r["status"] == "SUCCESS" and "maintenance_maybe_enabled" not in r, r
     assert r["ha_guests"] == ["ct:200", "vm:100"], r
     assert _side_effects(calls) == []
+
+
+# ---- preflight, busy and disable: the HA state must prove each change ----
+
+MAINT = {"pve1": "maintenance", "pve2": "online"}
+ONLINE = {"pve1": "online", "pve2": "online"}
+UNKNOWN = {"pve1": "unknown", "pve2": "online"}
+
+
+async def _pair_topology():
+    """A two-node cluster with this node (pve1) as the local node."""
+    return "pve1", True
+
+
+async def _pair_view(_node):
+    """The cluster view for pve1 with one peer, pve2."""
+    return "pve1", True, ["pve2"]
+
+
+async def _pair_info():
+    """cluster_info for the two-node cluster 'lab'."""
+    return {"name": "lab", "node": "pve1", "nodes": 2}
+
+
+async def _no_guests(_node):
+    """Fake running_guests_strict: no guests on this node."""
+    return []
+
+
+def _ha_sequence(states, calls=None, reads=None):
+    """Fake ``_ha_state``. Each entry is a full ``{node: state}`` map or an exception raised
+    instead; the last entry repeats. When ``reads`` is a list, each read appends
+    ``(pve1 state or exception name, qm starts run so far)``."""
+    seq = list(states)
+
+    async def _read(_node):
+        item = seq.pop(0) if len(seq) > 1 else seq[0]
+        if reads is not None:
+            started = sum(1 for c in (calls or []) if c[:2] == ["qm", "start"])
+            reads.append((type(item).__name__ if isinstance(item, Exception) else item.get("pve1"), started))
+        if isinstance(item, Exception):
+            raise item
+        return {"node_status": dict(item), "service_status": {}}, [], set()
+    return _read
+
+
+def _stopped_run(calls, start_rc=0):
+    """Fake ``_run``: every guest reports ``stopped``, ``start`` returns ``start_rc``, and every other
+    command succeeds."""
+    async def _run(argv, **_kw):
+        calls.append(argv)
+        if argv[0] == "pvesh":
+            return 1, b"", b"boom"
+        if argv[1:2] == ["status"]:
+            return 0, b"status: stopped\n", b""
+        if argv[1:2] == ["start"]:
+            return start_rc, b"", b"start refused"
+        return 0, b"", b""
+    return _run
+
+
+@pytest.mark.parametrize("state", [
+    MAINT,
+    {"pve1": "online", "pve2": "maintenance"},
+    {"pve1": "online"},
+    pve_cmds.PveError("HA manager status is unreadable; nothing changed"),
+], ids=["local-in-maintenance", "peer-in-maintenance", "peer-missing", "unreadable"])
+def test_preflight_start_refuses_any_member_not_online(monkeypatch, state):
+    """Any member in HA maintenance, a missing member, or unreadable HA state means no preflight starts."""
+    monkeypatch.setattr(pve_cmds, "_preflight_task", None)
+    monkeypatch.setattr(pve_cmds, "_preflight_id", "")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_cluster_view", _pair_view)
+    monkeypatch.setattr(pve_cmds, "cluster_info", _pair_info)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([state]))
+    r = asyncio.run(pve_cmds.node_maintenance(f"preflight-start:{'1' * 32}"))
+    assert r["status"] == "ERROR" and pve_cmds._preflight_task is None, r
+
+
+def test_preflight_ready_is_rechecked_before_it_is_reported(monkeypatch):
+    """A peer that enters maintenance while the preflight waits turns it into an error."""
+    monkeypatch.setattr(pve_cmds, "_preflight_task", None)
+    monkeypatch.setattr(pve_cmds, "_preflight_id", "")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_cluster_view", _pair_view)
+    monkeypatch.setattr(pve_cmds, "cluster_info", _pair_info)
+    # Read 1 is the start check; read 2 is the recheck before the preflight is reported ready.
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([ONLINE, {"pve1": "online", "pve2": "maintenance"}]))
+
+    async def _no_blockers(*_a, **_k):
+        return None
+    monkeypatch.setattr(pve_cmds, "_wait_maintenance_blockers", _no_blockers)
+    rid = "1" * 32
+
+    async def scenario():
+        started = await pve_cmds.node_maintenance(f"preflight-start:{rid}")
+        assert started["status"] == "SUCCESS", started
+        await asyncio.wait([pve_cmds._preflight_task])
+        return await pve_cmds.node_maintenance(f"preflight-status:{rid}")
+    r = asyncio.run(scenario())
+    assert r["status"] == "ERROR" and "pve2" in r["message"], r
+
+
+def test_preflight_enable_refuses_when_a_member_left_online_before_ha_changes(monkeypatch):
+    """Right before the ha-manager enable, every member must still read online: nothing is changed otherwise."""
+    rid = "1" * 32
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _recorder({}, calls))
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([{"pve1": "online", "pve2": "maintenance"}]))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    monkeypatch.setattr(pve_cmds, "_preflight_id", rid)
+    monkeypatch.setattr(pve_cmds, "_preflight_node", "pve1")
+    monkeypatch.setattr(pve_cmds, "_preflight_nodes", ["pve1", "pve2"])
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_preflight_heartbeat", pve_cmds.time.monotonic())
+
+    async def _no_blockers(*_a, **_k):
+        return []
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", _no_blockers)
+
+    async def scenario():
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(None)
+        monkeypatch.setattr(pve_cmds, "_preflight_task", done)
+        return await pve_cmds.node_maintenance(f"enable-preflight:{rid}")
+    with pytest.raises(pve_cmds.PveError, match="not online"):
+        asyncio.run(scenario())
+    assert not [c for c in calls if c[:2] == ["ha-manager", "crm-command"]], calls
+
+
+def _disable_setup(monkeypatch, tmp_path, states, calls, reads=None):
+    """A clustered host with one shut-down guest (vmid 200) waiting to be restarted."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    pve_cmds._save_shutdown([{"vmid": 200, "kind": "qemu"}])
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_run", _stopped_run(calls))
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence(states, calls=calls, reads=reads))
+
+
+def test_disable_restarts_guests_only_after_local_ha_reads_online(monkeypatch, tmp_path):
+    """Guests come back only once HA reads this node exactly ``online``, not merely "not maintenance"."""
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0)
+    calls, reads = [], []
+    _disable_setup(monkeypatch, tmp_path, [MAINT, MAINT, MAINT, ONLINE], calls, reads)
+    r = asyncio.run(pve_cmds.node_maintenance("disable"))
+    assert r["status"] == "SUCCESS" and r["restarted"] == [200], r
+    assert reads[-1][0] == "online" and all(started == 0 for _, started in reads), reads
+    assert [c for c in calls if c[:2] == ["qm", "start"]] == [["qm", "start", "200"]]
+
+
+@pytest.mark.parametrize("tail", [[MAINT], [UNKNOWN], [pve_cmds.PveError("HA manager status is unreadable")]],
+                         ids=["still-maintenance", "not-online", "unreadable"])
+def test_disable_unverified_ha_keeps_guests_down(monkeypatch, tmp_path, tail):
+    """Unless HA confirms online within the bound, the result is an error and no guest is restarted."""
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_TIMEOUT_S", 0)
+    calls = []
+    _disable_setup(monkeypatch, tmp_path, [MAINT, MAINT, *tail], calls)
+    r = asyncio.run(pve_cmds.node_maintenance("disable"))
+    assert r["status"] == "ERROR" and "unverified" in r["message"] and "no guest was restarted" in r["message"], r
+    assert not [c for c in calls if c[:2] == ["qm", "start"]], calls
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
+
+
+def test_every_status_reports_busy_and_finished_mutations_do_not(monkeypatch):
+    """A status poll during a mutation reports busy; a mutation's own result, built after its lock is released, does not."""
+    monkeypatch.setattr(pve_cmds, "_maintenance_mutating", False)
+    seen = {}
+
+    async def fake(action):
+        if action == "status":
+            return {"status": "SUCCESS"}
+        seen["status"] = await pve_cmds.node_maintenance("status")
+        seen["rejected"] = await pve_cmds.node_maintenance("enable")
+        return {"status": "SUCCESS"}
+    monkeypatch.setattr(pve_cmds, "_node_maintenance", fake)
+    mutation = asyncio.run(pve_cmds.node_maintenance("enable"))
+    idle = asyncio.run(pve_cmds.node_maintenance("status"))
+    assert seen["status"]["busy"] is True and seen["rejected"]["busy"] is True, seen
+    assert mutation["busy"] is False and idle["busy"] is False, (mutation, idle)
+
+
+def test_disable_reports_the_verified_online_read_not_the_stale_maintenance_one(monkeypatch, tmp_path):
+    """The first post-disable read still says maintenance; a later poll reads online. The result must
+    report the verified read (maintenance False), and the guest is restored only after that read."""
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0)
+    calls, reads = [], []
+    _disable_setup(monkeypatch, tmp_path, [MAINT, MAINT, ONLINE], calls, reads)
+    r = asyncio.run(pve_cmds.node_maintenance("disable"))
+    assert r["status"] == "SUCCESS" and r["maintenance"] is False and r["restarted"] == [200], r
+    assert reads[-1][0] == "online" and all(started == 0 for _, started in reads), reads
+    assert [c for c in calls if c[:2] == ["qm", "start"]] == [["qm", "start", "200"]]
+
+
+@pytest.mark.parametrize("peer_state", [
+    {"pve1": "online", "pve2": "maintenance"},
+    {"pve1": "online", "pve2": "unknown"},
+    {"pve1": "online"},
+], ids=["peer-in-maintenance", "peer-unknown", "peer-missing"])
+def test_direct_enable_refuses_when_a_non_target_peer_is_not_online(monkeypatch, peer_state):
+    """A legacy/direct OS_MAINTENANCE enable checks the current topology's peers right before the
+    ha-manager change; a peer not online refuses before any mutation."""
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _recorder({"/cluster/status": (0, CLUSTER_ROWS)}, calls))
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([peer_state]))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    with pytest.raises(pve_cmds.PveError, match="not online"):
+        asyncio.run(pve_cmds.node_maintenance("enable"))
+    assert _side_effects(calls) == [], calls
+
+
+# ---- a disable that is not verified or not complete keeps its failure and records ----
+
+async def _failed_drain():
+    """A background drain task that has already failed, as a drain leaves it."""
+    async def boom():
+        """Leave a completed task with a drain failure."""
+        raise RuntimeError("boom drain")
+    task = asyncio.ensure_future(boom())
+    await asyncio.wait([task])
+    return task
+
+
+def test_failed_online_wait_keeps_the_drain_failure_visible(monkeypatch, tmp_path):
+    """HA never reads online: the disable fails, the earlier drain failure stays visible, and even a
+    later online read does not clear it. Nothing is restored and the records stay."""
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_TIMEOUT_S", 0)
+    calls = []
+    _disable_setup(monkeypatch, tmp_path, [MAINT, MAINT, MAINT, ONLINE], calls)
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+
+    async def scenario():
+        monkeypatch.setattr(pve_cmds, "_drain_task", await _failed_drain())
+        disabled = await pve_cmds.node_maintenance("disable")
+        status = await pve_cmds.node_maintenance("status")  # HA now reads online
+        return disabled, status
+    disabled, status = asyncio.run(scenario())
+    assert disabled["status"] == "ERROR" and "unverified" in disabled["message"], disabled
+    assert status["status"] == "ERROR" and "boom drain" in status["message"], status
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
+    assert not [c for c in calls if c[:2] == ["qm", "start"]], calls
+
+
+def test_failed_restart_keeps_the_record_and_the_error(monkeypatch, tmp_path):
+    """HA reads online but a guest fails to start: disable is an ERROR, the record stays, the drain
+    failure stays, and status keeps reporting the error."""
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0)
+    calls = []
+    _disable_setup(monkeypatch, tmp_path, [MAINT, MAINT, ONLINE], calls)
+    monkeypatch.setattr(pve_cmds, "_run", _stopped_run(calls, start_rc=1))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+
+    async def scenario():
+        monkeypatch.setattr(pve_cmds, "_drain_task", await _failed_drain())
+        disabled = await pve_cmds.node_maintenance("disable")
+        status = await pve_cmds.node_maintenance("status")
+        return disabled, status
+    disabled, status = asyncio.run(scenario())
+    assert disabled["status"] == "ERROR" and "start failed" in disabled["message"], disabled
+    assert status["status"] == "ERROR" and "boom drain" in status["message"], status
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu"}]
+
+
+def test_restarted_agent_with_records_and_online_ha_refuses_status_and_preflight(monkeypatch, tmp_path):
+    """A restarted agent has no drain task, only the durable records. HA reads every member online,
+    but the guests were never restored: status and preflight both refuse."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_preflight_task", None)
+    monkeypatch.setattr(pve_cmds, "_preflight_id", "")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    pve_cmds._save_shutdown([{"vmid": 200, "kind": "qemu"}])
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_cluster_view", _pair_view)
+    monkeypatch.setattr(pve_cmds, "cluster_info", _pair_info)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([ONLINE]))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    status = asyncio.run(pve_cmds.node_maintenance("status"))
+    assert status["status"] == "ERROR" and "not restored" in status["message"], status
+    started = asyncio.run(pve_cmds.node_maintenance(f"preflight-start:{'1' * 32}"))
+    assert started["status"] == "ERROR" and "not restored" in started["message"], started
+    assert pve_cmds._preflight_task is None
+
+
+def test_successful_disable_clears_the_failure_and_permits_status_and_preflight(monkeypatch, tmp_path):
+    """Once HA reads online and every guest is restored, the records and the earlier drain failure are
+    gone, and later status and preflight succeed."""
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0)
+    monkeypatch.setattr(pve_cmds, "_preflight_task", None)
+    monkeypatch.setattr(pve_cmds, "_preflight_id", "")
+    monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    calls = []
+    _disable_setup(monkeypatch, tmp_path, [MAINT, MAINT, ONLINE], calls)
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    monkeypatch.setattr(pve_cmds, "_cluster_view", _pair_view)
+    monkeypatch.setattr(pve_cmds, "cluster_info", _pair_info)
+
+    async def _no_blockers(*_a, **_k):
+        return None
+    monkeypatch.setattr(pve_cmds, "_wait_maintenance_blockers", _no_blockers)
+    rid = "1" * 32
+
+    async def scenario():
+        monkeypatch.setattr(pve_cmds, "_drain_task", await _failed_drain())
+        disabled = await pve_cmds.node_maintenance("disable")
+        status = await pve_cmds.node_maintenance("status")
+        started = await pve_cmds.node_maintenance(f"preflight-start:{rid}")
+        await asyncio.wait([pve_cmds._preflight_task])
+        ready = await pve_cmds.node_maintenance(f"preflight-status:{rid}")
+        return disabled, status, started, ready
+    disabled, status, started, ready = asyncio.run(scenario())
+    assert disabled["status"] == "SUCCESS" and disabled["restarted"] == [200], disabled
+    assert disabled["maintenance"] is False, disabled
+    assert pve_cmds._load_shutdown() == []
+    assert status["status"] == "SUCCESS" and status["maintenance"] is False, status
+    assert started["status"] == "SUCCESS", started
+    assert ready["status"] == "SUCCESS" and ready["preflight"] == "ready", ready

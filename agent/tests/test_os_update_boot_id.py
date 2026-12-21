@@ -208,3 +208,60 @@ def test_uppercase_uuid_is_accepted_and_reported_in_canonical_lowercase():
     check, _ = _check()
     r = _reply(check, lambda: BOOT.upper() + "\n")
     assert r["boot_id"] == BOOT, r
+
+
+def _cluster_fake():
+    """cluster_info for a two-node cluster, so the reply is a clustered host's."""
+    async def _f():
+        return {"name": "lab", "node": "pve1", "nodes": 2}
+    return _f
+
+
+def _provider(result=None, error=None):
+    """A maintenance status provider that records each action it is asked for."""
+    asked = []
+
+    async def _p(action):
+        asked.append(action)
+        if error is not None:
+            raise error
+        return dict(result)
+    return _p, asked
+
+
+def test_without_a_provider_the_feature_contract_is_unchanged():
+    check, _ = _check(features=["existing"])
+    r = _reply(check, lambda: BOOT, cluster=_cluster_fake())
+    assert "maintenance-safety-v1" not in r["features"] and "maintenance_status" not in r, r
+    assert r["features"] == ["existing", "maintenance", "reboot-boot-id", "maintenance-preflight-v1"], r
+
+
+def test_clustered_host_with_a_provider_attaches_the_raw_status():
+    status = {"status": "SUCCESS", "node": "pve1", "maintenance": False, "busy": False}
+    provider, asked = _provider(status)
+    check, _ = _check(updates=[{"name": "pve-kernel"}])
+    r = asyncio.run(agent.os_update_check_reply(
+        True, check_updates=check, read_boot_id=lambda: BOOT,
+        cluster_info=_cluster_fake(), maintenance_status=provider))
+    assert r["maintenance_status"] == status and asked == ["status"], r
+    assert "maintenance-safety-v1" in r["features"] and r["updates"] == [{"name": "pve-kernel"}], r
+
+
+def test_a_pve_error_from_the_provider_is_reported_and_the_inventory_still_arrives():
+    provider, _ = _provider(error=agent.pve_cmds.PveError("HA manager status is unreadable"))
+    check, _ = _check(updates=[{"name": "pve-kernel"}])
+    r = asyncio.run(agent.os_update_check_reply(
+        True, check_updates=check, read_boot_id=lambda: BOOT,
+        cluster_info=_cluster_fake(), maintenance_status=provider))
+    assert r["maintenance_status"] == {"status": "ERROR", "message": "HA manager status is unreadable"}, r
+    assert r["status"] == "SUCCESS" and r["updates"] == [{"name": "pve-kernel"}], r
+
+
+def test_standalone_host_does_not_ask_the_provider():
+    provider, asked = _provider({"status": "SUCCESS"})
+    check, _ = _check()
+    r = asyncio.run(agent.os_update_check_reply(
+        True, check_updates=check, read_boot_id=lambda: BOOT,
+        cluster_info=_no_cluster(), maintenance_status=provider))
+    assert asked == [] and "maintenance_status" not in r, r
+    assert "maintenance-safety-v1" in r["features"], r
