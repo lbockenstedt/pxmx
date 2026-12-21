@@ -467,6 +467,22 @@ def test_idle_active_target_manual_reenable_is_forwarded_under_fresh_v2_proof():
     assert fake.enables == ["agent2"]
 
 
+@pytest.mark.parametrize("pending", [False, None, 0, "true", "missing"],
+                         ids=["false", "none", "zero", "string_true", "missing"])
+def test_manual_reenable_of_active_target_without_tracked_pending_is_refused(pending):
+    """Active own maintenance whose pending ownership is not exactly True is untracked and is never adopted."""
+    statuses = _active_pending_statuses()
+    if pending == "missing":
+        del statuses["agent2"]["maintenance_intent_pending"]
+    else:
+        statuses["agent2"]["maintenance_intent_pending"] = pending
+    cp, spoke, fake = _build(statuses=statuses)
+    result = _run(_enable("manual", cp, spoke, "agent2", "pve2"))
+    assert result["status"] == "ERROR"
+    assert result["maintenance_maybe_enabled"] is False
+    assert fake.enables == []
+
+
 def test_os_enable_of_the_same_active_target_is_refused():
     """The idempotent exception is manual-only: an OS enable of the same active, pending target is refused with no enables."""
     cp, spoke, fake = _build(statuses=_active_pending_statuses())

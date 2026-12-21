@@ -594,6 +594,50 @@ def test_a_manual_enable_with_no_guests_and_no_drain_work_still_keeps_the_reserv
     assert status["maintenance_intent_pending"] is True and status["maintenance"] is True, status
 
 
+@pytest.mark.parametrize("saved", [None, False], ids=["no-intent-file", "intent-false"])
+def test_setter_refuses_active_own_maintenance_without_tracked_ownership(monkeypatch, saved):
+    """Fresh active own maintenance with no pending intent is untracked: refuse, send nothing, save nothing."""
+    calls = _world(monkeypatch, lambda: _frames({"pve1": "maintenance", "pve2": "online"}))
+    if saved is False:
+        pve_cmds._save_maintenance_intent("pve1", False)
+    result = _call(pve_cmds.set_ha_node_maintenance("pve1", True))
+    assert result["status"] == "ERROR" and result["maintenance_maybe_enabled"] is False, result
+    assert "without tracked ownership" in result["message"] and "verified disable" in result["message"]
+    assert _ha_calls(calls) == []
+    if saved is False:
+        assert _intent_file() == {"node": "pve1", "pending": False}
+    else:
+        assert not pve_cmds._maintenance_intent_path().exists()
+
+
+def test_setter_allows_a_tracked_active_own_manual_repeat(monkeypatch):
+    """Own maintenance with the recorded pending intent stays an idempotent repeat that keeps ownership."""
+    calls = _world(monkeypatch, lambda: _frames({"pve1": "maintenance", "pve2": "online"}))
+    pve_cmds._save_maintenance_intent("pve1", True)
+    result = _call(pve_cmds.set_ha_node_maintenance("pve1", True))
+    assert result["status"] == "SUCCESS", result
+    assert len(_ha_calls(calls, "enable")) == 1
+    assert _intent_file() == {"node": "pve1", "pending": True}
+
+
+def test_setter_still_stops_on_pending_intent_when_the_node_reads_online(monkeypatch):
+    """A pending intent with the node online is an unresolved earlier enable: no second native enable."""
+    calls = _world(monkeypatch, lambda: _frames())
+    pve_cmds._save_maintenance_intent("pve1", True)
+    result = _call(pve_cmds.set_ha_node_maintenance("pve1", True))
+    assert result["status"] == "ERROR" and "unresolved" in result["message"], result
+    assert _ha_calls(calls) == []
+
+
+def test_a_verified_native_single_member_cluster_reports_one_node(monkeypatch):
+    """A configured one-member cluster (native cluster row plus the local node) stays clustered with nodes=1."""
+    rows = [{"type": "cluster", "name": "lab", "nodes": 1},
+            {"type": "node", "name": "pve1", "local": 1, "online": 1}]
+    _world(monkeypatch, lambda: _frames(), rows=rows)
+    assert _call(pve_cmds._maintenance_topology()) == ("pve1", True, ["pve1"])
+    assert _call(pve_cmds.cluster_info()) == {"name": "lab", "node": "pve1", "nodes": 1}
+
+
 def test_a_failed_intent_write_stops_every_enable_before_the_send(monkeypatch):
     calls, seen = _enable_world(monkeypatch)
 

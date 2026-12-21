@@ -802,8 +802,8 @@ async def _pvesh_json(path: str, timeout: int = 15) -> Any:
 
 
 async def cluster_info() -> Dict[str, Any]:
-    """``{name, node, nodes}`` when this host is a member of a multi-node
-    Proxmox cluster, else ``{}`` only for a verified standalone host. Lets
+    """``{name, node, nodes}`` when this host is a member of a configured
+    Proxmox cluster (including a one-member cluster), else ``{}`` only for a verified standalone host. Lets
     the hub's OS-updates module put a clustered node into HA maintenance
     before an auto-reboot."""
     _, clustered, _ = await _maintenance_topology()
@@ -817,8 +817,8 @@ async def cluster_info() -> Dict[str, Any]:
     cluster = next((r for r in rows if r.get("type") == "cluster"), None)
     nodes = [r for r in rows if r.get("type") == "node"]
     local = next((r for r in nodes if r.get("local") in (1, True)), None)
-    # Only report a real multi-node cluster.
-    if not cluster or not local or len(nodes) < 2:
+    # Report any configured cluster, including a one-member one; the topology check already proved it native.
+    if not cluster or not local or len(nodes) < 1:
         raise PveError("cluster inventory changed or is malformed; host topology is unverified")
     if not isinstance(cluster.get("name"), str) or not cluster["name"].strip():
         raise PveError("cluster name is unavailable; host topology is unverified")
@@ -2272,8 +2272,14 @@ async def set_ha_node_maintenance(node: Any, enable: Any) -> Dict[str, Any]:
             if not _ha_boot_verified and ms["node_status"].get(node) != "maintenance":
                 _start_ha_boot_verification(node)
                 raise PveError("HA startup recovery is not verified; no enable was sent")
-            if (await asyncio.to_thread(_load_maintenance_intent, node)
-                    and ms["node_status"].get(node) != "maintenance"):
+            saved = await asyncio.to_thread(_load_maintenance_intent, node)
+            maintained = ms["node_status"].get(node) == "maintenance"
+            if maintained and not saved:
+                # Maintenance this agent never recorded may be external; adopting it would skip owned recovery.
+                return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": False,
+                        "message": f"{node} is already maintained without tracked ownership; "
+                                   "run verified disable first"}
+            if saved and not maintained:
                 raise PveError("an earlier maintenance enable is unresolved; run disable first")
             await asyncio.to_thread(_save_maintenance_intent, node, True)
         rc, out, err = await _run(ha_maintenance_argv(node, enable), check=False, timeout=30)
