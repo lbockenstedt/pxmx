@@ -205,6 +205,13 @@ override is not an automated AB approval and does not change AB's review bar,
 smoke, CI, or branch protections. When AB's review changes, change it in `ab`
 (`pr_review.py`, `fix_engine.py`), not here.
 
+## Name PRs and branches by what they change
+
+Every PR title is a brief, specific summary of the feature or fix it delivers —
+what it changes and why — never a generic label ("fix", "update", "changes",
+"misc"). Branch names use descriptive slugs that reflect the change
+(`fix/<slug>`, `feat/<slug>`, `chore/<slug>`), not dates or numbers alone.
+
 Fleet rules (`AGENTS.md`), operating rules (`.github/ai-rules.md`), specialist
 agents (`.github/agents/`), and skills are synced from `lm`, never edited in
 spoke copies.
