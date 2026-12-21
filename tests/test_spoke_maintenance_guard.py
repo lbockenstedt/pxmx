@@ -451,3 +451,58 @@ def test_enable_without_a_control_plane_is_refused_with_explicit_false_on_both_p
     for result in (manual, os_path):
         assert result["status"] == "ERROR"
         assert result["maintenance_maybe_enabled"] is False
+
+
+def _active_pending_statuses(**target_overrides):
+    """Peer agent1 is clear; target agent2 is already in HA maintenance with pending ownership intent."""
+    target = _status("pve2", maintenance=True, maintenance_intent_pending=True, **target_overrides)
+    return {"agent1": _status("pve1"), "agent2": target}
+
+
+def test_idle_active_target_manual_reenable_is_forwarded_under_fresh_v2_proof():
+    """A manual re-enable of an idle, v2-proven target already in maintenance is idempotent and forwards to agent2 only."""
+    cp, spoke, fake = _build(statuses=_active_pending_statuses())
+    result = _run(_enable("manual", cp, spoke, "agent2", "pve2"))
+    assert result["status"] == "SUCCESS"
+    assert fake.enables == ["agent2"]
+
+
+def test_os_enable_of_the_same_active_target_is_refused():
+    """The idempotent exception is manual-only: an OS enable of the same active, pending target is refused with no enables."""
+    cp, spoke, fake = _build(statuses=_active_pending_statuses())
+    result = _run(_enable("os", cp, spoke, "agent2", "pve2"))
+    assert result["status"] == "ERROR"
+    assert result["maintenance_maybe_enabled"] is False
+    assert fake.enables == []
+
+
+@pytest.mark.parametrize("unsafe", [
+    {"maintenance": True, "maintenance_intent_pending": True},
+    {"maintenance_intent_pending": True},
+    {"busy": True},
+    {"draining": True},
+    {"maintenance_safety_v2": False},
+], ids=["in_maintenance", "pending", "busy", "draining", "v2_marker_false"])
+def test_manual_reenable_is_refused_when_another_member_is_unsafe(unsafe):
+    """The idempotent exception never relaxes the other members: any unsafe peer refuses the target's re-enable."""
+    statuses = _active_pending_statuses()
+    statuses["agent1"] = _status("pve1", **unsafe)
+    cp, spoke, fake = _build(statuses=statuses)
+    result = _run(_enable("manual", cp, spoke, "agent2", "pve2"))
+    assert result["status"] == "ERROR"
+    assert result["maintenance_maybe_enabled"] is False
+    assert fake.enables == []
+
+
+@pytest.mark.parametrize("unsafe", [
+    {"busy": True},
+    {"draining": True},
+    {"maintenance_safety_v2": False},
+], ids=["busy", "draining", "v2_marker_false"])
+def test_manual_reenable_is_refused_when_the_target_itself_is_unsafe(unsafe):
+    """The target's own busy, draining or unproven state also refuses its idempotent manual re-enable."""
+    cp, spoke, fake = _build(statuses=_active_pending_statuses(**unsafe))
+    result = _run(_enable("manual", cp, spoke, "agent2", "pve2"))
+    assert result["status"] == "ERROR"
+    assert result["maintenance_maybe_enabled"] is False
+    assert fake.enables == []

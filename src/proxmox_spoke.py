@@ -238,6 +238,9 @@ class ProxmoxSpoke(BaseSpoke):
 
                 replies = await asyncio.gather(*(read_owner(name) for name in members))
                 for name, reply in zip(members, replies):
+                    # An idle own target already in HA maintenance is an idempotent manual
+                    # request: its durable ownership intent stays pending until verified disable.
+                    # Never relax peer clearance, live proof, or busy/draining checks.
                     idempotent = (command == "PXMX_NODE_MAINTENANCE" and name == local
                                   and isinstance(reply, dict) and reply.get("maintenance") is True)
                     if (not isinstance(reply, dict) or reply.get("status") != "SUCCESS"
