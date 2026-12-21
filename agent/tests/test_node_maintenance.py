@@ -945,11 +945,21 @@ def test_unresolved_ha_shutdown_is_not_restarted(monkeypatch, tmp_path):
     assert calls == [] and pve_cmds._load_shutdown() == records
 
 
-def test_ha_restart_is_left_to_proxmox(monkeypatch, tmp_path):
-    """Maintenance exit leaves HA to restart and rebalance its own guest."""
+def test_ha_guest_record_is_dropped_only_when_live_ha_reads_started(monkeypatch, tmp_path):
+    """An HA-stopped guest is restored by HA, never by hand: its record goes only when a live
+    HA read shows the service started."""
     monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
     pve_cmds._save_shutdown([{"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}])
     calls = []
+
+    async def topology():
+        return "pve1", True
+
+    async def ha(_node):
+        return {"node_status": {"pve1": "online", "pve2": "online"},
+                "service_status": {"vm:200": {"node": "pve1", "state": "started"}}}, [], set()
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha)
     monkeypatch.setattr(pve_cmds, "_run", _restart_run(calls, statuses={200: "running"}))
     started, failures = asyncio.run(pve_cmds._restart_shutdown_guests())
     assert started == [] and failures == []

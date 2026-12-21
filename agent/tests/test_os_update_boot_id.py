@@ -257,6 +257,35 @@ def test_a_pve_error_from_the_provider_is_reported_and_the_inventory_still_arriv
     assert r["status"] == "SUCCESS" and r["updates"] == [{"name": "pve-kernel"}], r
 
 
+@pytest.mark.parametrize("local", ["unknown", "offline"])
+def test_production_status_provider_never_verifies_an_unexpected_local_state(monkeypatch, tmp_path, local):
+    """Through the real node_maintenance provider: the raw status says maintenance unverified, so the
+    hub cannot take it as a clear, while the OS inventory still arrives."""
+    pve = agent.pve_cmds
+    monkeypatch.setattr(pve, "_MAINT_STATE", tmp_path / "m.json")
+
+    async def topology():
+        return "pve1", True
+
+    async def ha(_node):
+        return {"node_status": {"pve1": local, "pve2": "online"}, "service_status": {}}, [], set()
+
+    async def no_guests(_node):
+        return []
+    monkeypatch.setattr(pve, "_maintenance_topology", topology)
+    monkeypatch.setattr(pve, "_ha_state", ha)
+    monkeypatch.setattr(pve, "running_guests_strict", no_guests)
+    check, _ = _check(updates=[{"name": "pve-kernel"}])
+    r = asyncio.run(agent.os_update_check_reply(
+        True, check_updates=check, read_boot_id=lambda: BOOT,
+        cluster_info=_cluster_fake(), maintenance_status=pve.node_maintenance))
+    status = r["maintenance_status"]
+    assert status["status"] == "ERROR" and status["maintenance"] is None, r
+    assert status["maintenance"] is not False and "unverified" in status["message"], r
+    assert r["status"] == "SUCCESS" and r["updates"] == [{"name": "pve-kernel"}], r
+
+
+
 def test_standalone_host_does_not_ask_the_provider():
     provider, asked = _provider({"status": "SUCCESS"})
     check, _ = _check()

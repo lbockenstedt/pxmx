@@ -843,3 +843,161 @@ def test_successful_disable_clears_the_failure_and_permits_status_and_preflight(
     assert status["status"] == "SUCCESS" and status["maintenance"] is False, status
     assert started["status"] == "SUCCESS", started
     assert ready["status"] == "SUCCESS" and ready["preflight"] == "ready", ready
+
+
+# ---- HA guests: restored only by HA, verified live; never started by hand ----
+
+def _ha_reads(states, services):
+    """Fake ``_ha_state``: each read takes the next ``node_status`` map from ``states`` (an exception
+    entry is raised instead; the last entry repeats), with the same HA ``service_status`` every time."""
+    seq = list(states)
+
+    async def _read(_node):
+        item = seq.pop(0) if len(seq) > 1 else seq[0]
+        if isinstance(item, Exception):
+            raise item
+        return {"node_status": dict(item), "service_status": dict(services)}, [], set()
+    return _read
+
+
+def _ha_stopped_record(tmp_path):
+    """Write one HA-managed shutdown record (vm 200) that is waiting for HA to restart it."""
+    pve_cmds._save_shutdown([{"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}])
+
+
+@pytest.mark.parametrize("state", ["stopped", "error", "disabled", "ignored", "request_start",
+                                   "freeze", "recovery", "missing"])
+def test_ha_record_is_kept_unless_live_ha_reads_the_service_started(monkeypatch, tmp_path, state):
+    """Every HA state other than started (or a missing service) keeps the record, reports it, and never
+    starts the guest by hand."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    _ha_stopped_record(tmp_path)
+    calls = []
+    services = {} if state == "missing" else {"vm:200": {"node": "pve1", "state": state}}
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_reads([ONLINE], services))
+    monkeypatch.setattr(pve_cmds, "_run", _stopped_run(calls))
+    started, failures = asyncio.run(pve_cmds._restart_shutdown_guests())
+    assert started == [] and len(failures) == 1 and "not started" in failures[0], failures
+    assert not [c for c in calls if c[1:2] == ["start"]], calls
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}]
+
+
+@pytest.mark.parametrize("outputs", [
+    {"/cluster/ha/status/manager_status": (0, {"manager_status": {
+        "node_status": {"pve1": "online", "pve2": "online"},
+        "service_status": {"vm:200": {"node": "pve1", "state": "bogus"}}}})},
+    {},  # unreadable HA status
+], ids=["malformed-state", "unreadable"])
+def test_malformed_or_unreadable_ha_keeps_the_record(monkeypatch, tmp_path, outputs):
+    """The live read goes through the real _ha_state: malformed or unreadable HA data fails closed."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    _ha_stopped_record(tmp_path)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_run", _recorder(outputs, calls))
+    started, failures = asyncio.run(pve_cmds._restart_shutdown_guests())
+    assert started == [] and len(failures) == 1, failures
+    assert not [c for c in calls if c[1:2] == ["start"]], calls
+    assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}]
+
+
+def test_ha_record_is_dropped_when_ha_restarted_the_service_on_another_node(monkeypatch, tmp_path):
+    """HA may restart the guest on a peer: a live ``started`` state on any node is a valid recovery."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    _ha_stopped_record(tmp_path)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_reads([ONLINE],
+                                                         {"vm:200": {"node": "pve2", "state": "started"}}))
+    monkeypatch.setattr(pve_cmds, "_run", _stopped_run(calls))
+    started, failures = asyncio.run(pve_cmds._restart_shutdown_guests())
+    assert started == [] and failures == []
+    assert not [c for c in calls if c[1:2] == ["start"]], calls
+    assert pve_cmds._load_shutdown() == []
+
+
+@pytest.mark.parametrize("service, expect", [
+    ({"node": "pve1", "state": "stopped"}, "ERROR"),
+    ({"node": "pve1", "state": "started"}, "SUCCESS"),
+], ids=["stopped-keeps-record", "started-clears-record"])
+def test_disable_clears_an_ha_record_only_when_ha_reads_the_service_started(monkeypatch, tmp_path,
+                                                                           service, expect):
+    """Through disable: a stopped HA service keeps the record and the earlier drain failure; a started
+    service clears both only after the online read has been verified."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0)
+    _ha_stopped_record(tmp_path)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_run", _stopped_run(calls))
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_reads([MAINT, MAINT, ONLINE], {"vm:200": service}))
+
+    async def scenario():
+        monkeypatch.setattr(pve_cmds, "_drain_task", await _failed_drain())
+        return await pve_cmds.node_maintenance("disable")
+    r = asyncio.run(scenario())
+    assert r["status"] == expect, r
+    assert not [c for c in calls if c[1:2] == ["start"]], calls
+    if expect == "ERROR":
+        assert "not started" in r["message"] and "boom drain" in r["message"], r
+        assert pve_cmds._load_shutdown() == [{"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}]
+    else:
+        assert pve_cmds._load_shutdown() == [] and r["maintenance"] is False, r
+
+
+@pytest.mark.parametrize("local", ["unknown", "offline"])
+def test_direct_enable_refuses_an_unexpected_local_state_before_any_change(monkeypatch, local):
+    """A direct enable accepts this node only as online or maintenance (the idempotent legacy case)."""
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _recorder({"/cluster/status": (0, CLUSTER_ROWS)}, calls))
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([{"pve1": local, "pve2": "online"}]))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    with pytest.raises(pve_cmds.PveError, match="local HA node state"):
+        asyncio.run(pve_cmds.node_maintenance("enable"))
+    assert _side_effects(calls) == [], calls
+
+
+def test_direct_enable_allows_local_maintenance_as_the_idempotent_legacy_case(monkeypatch):
+    """A node already in maintenance with every peer online may still take a legacy enable."""
+    calls = []
+
+    async def _noop_drain(*_a, **_k):
+        return None
+    monkeypatch.setattr(pve_cmds, "_run", _recorder({"/cluster/status": (0, CLUSTER_ROWS)}, calls))
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([{"pve1": "maintenance", "pve2": "online"}]))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    monkeypatch.setattr(pve_cmds, "_drain_node", _noop_drain)
+
+    async def scenario():
+        r = await pve_cmds.node_maintenance("enable")
+        await asyncio.wait([pve_cmds._drain_task])
+        return r
+    r = asyncio.run(scenario())
+    assert r["status"] == "SUCCESS", r
+    assert [c for c in calls if c[:2] == ["ha-manager", "crm-command"]], calls
+
+
+# ---- clustered status: only an exact HA state is a verdict on maintenance ----
+
+@pytest.mark.parametrize("local, maintenance, status", [
+    ("online", False, "SUCCESS"),
+    ("maintenance", True, "SUCCESS"),
+    ("unknown", None, "ERROR"),
+    ("offline", None, "ERROR"),
+], ids=["online-is-clear", "maintenance-is-set", "unknown-is-unverified", "offline-is-unverified"])
+def test_clustered_status_reports_maintenance_only_from_an_exact_local_state(monkeypatch, tmp_path,
+                                                                              local, maintenance, status):
+    """A status read never coerces an unexpected HA state to 'not in maintenance'."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([{"pve1": local, "pve2": "online"}]))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    r = asyncio.run(pve_cmds.node_maintenance("status"))
+    assert r["status"] == status and r["maintenance"] is maintenance, r
+    if maintenance is None:
+        assert "unverified" in r["message"] and repr(local) in r["message"], r
+    else:
+        assert "message" not in r, r

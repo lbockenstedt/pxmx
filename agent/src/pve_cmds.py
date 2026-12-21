@@ -1065,6 +1065,16 @@ def _require_members_online(ms: Dict[str, Any], nodes: List[str]) -> None:
         raise PveError(f"HA node state is not online for {', '.join(bad)}; nothing changed")
 
 
+def _require_direct_enable_states(ms: Dict[str, Any], node: str, peers: List[str]) -> None:
+    """Raise PveError unless this node reads ``online`` or ``maintenance`` and every non-target peer
+    reads ``online``. ``maintenance`` on this node is the idempotent legacy case and stays allowed;
+    any other local state, such as ``unknown``, is refused before ha-manager changes anything."""
+    local = ms["node_status"].get(node)
+    if local not in ("online", "maintenance"):
+        raise PveError(f"local HA node state is {local!r}; nothing changed")
+    _require_members_online(ms, peers)
+
+
 async def _no_unrestored_guests() -> None:
     """Raise PveError while durable shutdown records exist. Every member reading online is not
     recovery by itself: guests shut down for an earlier maintenance must be restored by disable first."""
@@ -1609,8 +1619,10 @@ async def _restart_shutdown_guests() -> Tuple[List[int], List[str]]:
     failure messages)``. Non-HA guest state is checked first: a running guest
     is not started again, and its record is dropped; a stopped guest is started,
     and its record is dropped only after the start succeeds. A guest whose status
-    or start fails keeps its record. HA guests are left to Proxmox. Progress is
-    saved after every guest, so an interrupted run is safe to repeat."""
+    or start fails keeps its record. An HA guest is never started by hand: its record
+    is dropped only when a live HA read shows its service ``started`` (on any node). Any
+    other HA state, a missing service or an unreadable HA read keeps the record as evidence
+    and reports a failure. Progress is saved after every guest, so an interrupted run is safe to repeat."""
     records = await asyncio.to_thread(_load_shutdown)
     left: List[Dict[str, Any]] = []
     started: List[int] = []
@@ -1626,7 +1638,16 @@ async def _restart_shutdown_guests() -> Tuple[List[int], List[str]]:
                 await asyncio.to_thread(_save_shutdown, left + records[idx + 1:])
                 continue
             if g.get("ha_phase") == "stopped":
-                keep = False
+                # Verify HA's own state live, never start the guest by hand. Missing or malformed HA
+                # data raises PveError, which keeps the record.
+                node = (await _maintenance_topology())[0]
+                service = (await _ha_state(node))[0]["service_status"].get(f"vm:{vmid}")
+                state = service.get("state") if isinstance(service, dict) else "missing"
+                if state == "started":
+                    keep = False
+                else:
+                    failures.append(f"{kind} {vmid}: HA service is {state!r}, not started; "
+                                    "not restarted by hand, record kept")
             elif await _guest_state(vmid, kind) == "stopped":
                 rc, _, _ = await _run([tool, "start", str(vmid)], check=False, timeout=120)
                 if rc == 0:
@@ -1787,9 +1808,9 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
             # Right before the ha-manager change, every member must still read online.
             _require_members_online(pre_ms, _preflight_nodes)
         elif action == "enable":
-            # A direct enable moves no peer, so every non-target peer must read online. This node's
-            # own state is not checked: a legacy enable on a node already in maintenance is idempotent.
-            _require_members_online(pre_ms, peers)
+            # A direct enable moves no peer: every non-target peer must read online, and this node must
+            # read online or maintenance (a legacy enable on a node already in maintenance is idempotent).
+            _require_direct_enable_states(pre_ms, node, peers)
         enable_sent = action == "enable"
         try:
             rc, _, err = await _run(["ha-manager", "crm-command", "node-maintenance", action, node],
@@ -1846,12 +1867,17 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
         failure = _drain_failure() or failure
         aborted = aborted or _drain_abort or _drain_was_aborted()
         draining = _drain_active()
-        maint = ((ms.get("node_status") or {}).get(node) == "maintenance") if clustered else (
-            action == "enable" or bool(await asyncio.to_thread(_load_shutdown)))
-        # Durable records with HA reading this node out of maintenance and no drain running: guests
+        local_state = (ms.get("node_status") or {}).get(node) if clustered else None
+        if clustered:
+            # Only an exact HA state is a verdict: online means not in maintenance, maintenance means in
+            # maintenance. Any other state is unverified and is reported as None, never coerced to False.
+            maint = {"online": False, "maintenance": True}.get(local_state)
+        else:
+            maint = action == "enable" or bool(await asyncio.to_thread(_load_shutdown))
+        # Durable records with HA verifiably reading this node online and no drain running: guests
         # shut down for maintenance were never restored. This holds after an agent restart too, when
-        # no task remains. A running drain or HA maintenance keeps the records legitimate.
-        unrestored = (bool(await asyncio.to_thread(_load_shutdown)) and not maint
+        # no task remains. Unverified or in-maintenance states keep the records legitimate.
+        unrestored = (bool(await asyncio.to_thread(_load_shutdown)) and maint is False
                       and not _drain_active())
     except Exception as e:  # noqa: BLE001
         if enable_sent:
@@ -1862,6 +1888,8 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
     # A drain that died, a drain that was aborted (until disable finishes it), or a guest
     # that could not be brought back, is never a success.
     problems = list(start_failures)
+    if maint is None:
+        problems.insert(0, f"this node's HA state is {local_state!r}; maintenance is unverified")
     if unrestored:
         problems.insert(0, "guests shut down for maintenance were not restored; run disable to restore them")
     if failure:
