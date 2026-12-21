@@ -183,6 +183,7 @@ class ProxmoxSpoke(BaseSpoke):
         acquired = False
         forwarded = False
         try:
+            # Resolve the owning agent while every enable shares the same dispatch lock.
             await asyncio.wait_for(self._maintenance_enable_lock.acquire(), timeout=4)
             acquired = True
             agents = self.control_plane.connected_agents or {}
@@ -217,6 +218,7 @@ class ProxmoxSpoke(BaseSpoke):
                 cluster = agents[agent_id].get("cluster_name")
                 if not isinstance(cluster, str) or not cluster:
                     raise RuntimeError("the owning cluster identity is unavailable")
+                # Match every full member before concurrently reading its own agent's live proof.
                 owners = {}
                 for name in members:
                     matches = [aid for aid, info in agents.items()
@@ -246,6 +248,7 @@ class ProxmoxSpoke(BaseSpoke):
                             or (not idempotent and (reply.get("maintenance") is not False
                                 or reply.get("maintenance_intent_pending") is not False))):
                         raise RuntimeError(f"{name} is not verified out of maintenance")
+            # The agent saves its reservation before ACK; hold the lock through that reply.
             payload = {**data, "_maintenance_guarded": True}
             forwarded = True
             return await self._send_enable(command, payload, agent_id)

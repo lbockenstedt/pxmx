@@ -1247,6 +1247,7 @@ async def _verify_ha_boot(node: str) -> bool:
     in the live CRM's unpublished cycle. Freeze the LRM floor instead of chasing heartbeats."""
     global _ha_boot_verified
     deadline = time.monotonic() + _HA_ONLINE_TIMEOUT_S
+    # Baseline only after the queue probe, so an earlier unpublished CRM cycle cannot suffice.
     probe = (await _ha_state(node))[0]
     if probe["node_status"].get(node) != "online":
         return False
@@ -1255,6 +1256,7 @@ async def _verify_ha_boot(node: str) -> bool:
         return False
     master, stamp = baseline["master_node"], baseline["timestamp"]
     floor: Optional[float] = None
+    # CRM failover resets the witness; a later local publication must follow that witness.
     while time.monotonic() < deadline:
         ms = (await _ha_state(node))[0]
         if ms["node_status"].get(node) != "online":
