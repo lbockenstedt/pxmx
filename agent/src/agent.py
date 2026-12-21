@@ -572,9 +572,18 @@ async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, c
     a bug and propagates to the dispatcher's error handler. The three callables are injected
     so tests can pass harmless fakes. ``maintenance_status`` is an optional provider; when it is
     given, its ``'status'`` read is attached on a clustered host and ``maintenance-safety-v1`` is
-    advertised. A PveError from it is reported in place of the status, so the inventory still arrives."""
+    advertised. ``maintenance-safety-v2`` (native request proof) is advertised too, unless that status
+    says ``maintenance_requests_supported`` is false. A PveError from it is reported in place of the
+    status, so the inventory still arrives. The check result is copied and stripped of any cluster,
+    status and v1/v2 markers it carries (it may be cached), so only this call's live data is advertised."""
     # The update check and the boot-ID read are blocking file/command work: run them off the loop.
-    result = await asyncio.to_thread(check_updates, refresh)
+    # Work on a copy and drop any HA proof the (possibly cached) check result carries: only what this
+    # call reads from the live cluster and provider may be advertised, never an old reply's proof.
+    result = dict(await asyncio.to_thread(check_updates, refresh))
+    result.pop("pve_cluster", None)
+    result.pop("maintenance_status", None)
+    result["features"] = [f for f in (result.get("features") or [])
+                          if f not in ("maintenance-safety-v1", "maintenance-safety-v2")]
     cluster = await cluster_info()
     if cluster:
         result["pve_cluster"] = cluster
@@ -587,9 +596,11 @@ async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, c
                 result["maintenance_status"] = await maintenance_status("status")
             except pve_cmds.PveError as exc:
                 result["maintenance_status"] = {"status": "ERROR", "message": str(exc)}
+        if (result.get("maintenance_status") or {}).get("maintenance_requests_supported") is not False:
+            new_features.append("maintenance-safety-v2")
     # Keep the existing features in order, drop repeats, and add ours once.
     # Standalone hosts too: maintenance shuts guests down before a reboot.
-    result["features"] = list(dict.fromkeys(list(result.get("features") or []) + new_features))
+    result["features"] = list(dict.fromkeys(result["features"] + new_features))
     boot = ""
     try:
         raw = await asyncio.to_thread(read_boot_id)
@@ -611,6 +622,15 @@ async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, c
 _TELEMETRY_WAKE_CMDS = frozenset({
     "OS_UPDATE_APPLY", "OS_UPDATE_APPLY_PACKAGES", "OS_MAINTENANCE",
     "PXMX_NODE_MAINTENANCE", "PXMX_NODE_REBOOT", "OS_REBOOT"})
+
+
+async def _require_maintenance_spoke_guard(data: Dict[str, Any]) -> None:
+    """An old spoke must not bypass cluster-wide serialization during a rolling update."""
+    if data.get("_maintenance_guarded") is True:
+        return
+    _, clustered, _ = await pve_cmds._maintenance_topology()
+    if clustered:
+        raise pve_cmds.PveError("update the owning maintenance relay to verify cluster safety; no enable was sent")
 
 
 class ProxmoxAgent:
@@ -2868,8 +2888,11 @@ class ProxmoxAgent:
                         # HA maintenance mode around a hub auto-reboot of a
                         # clustered host (see pve_cmds.node_maintenance).
                         try:
+                            action = str((data or {}).get("action") or "status")
+                            if action == "enable" or action.startswith("enable-preflight:"):
+                                await _require_maintenance_spoke_guard(data or {})
                             result = await pve_cmds.node_maintenance(
-                                str((data or {}).get("action") or "status"))
+                                action)
                         except Exception as e:  # noqa: BLE001
                             result = {"status": "ERROR", "message": str(e)}
 
@@ -2877,6 +2900,8 @@ class ProxmoxAgent:
                     # hub's Hypervisors → Nodes "Maintenance" button).
                     elif cmd_type == "PXMX_NODE_MAINTENANCE":
                         try:
+                            if (data or {}).get("enable") is True:
+                                await _require_maintenance_spoke_guard(data or {})
                             result = await pve_cmds.set_ha_node_maintenance(
                                 (data or {}).get("node"), (data or {}).get("enable"))
                         except Exception as e:  # noqa: BLE001
