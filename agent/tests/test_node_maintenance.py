@@ -594,11 +594,17 @@ def test_preflight_leaves_remote_unlock_to_its_own_node(monkeypatch):
     assert unlocked == [local]
 
 
+async def _online_ha(_node):
+    """Fake ``_ha_state``: HA reads cleanly with every named member ``online`` and no HA guests."""
+    return {"node_status": {"pve1": "online", "pve2": "online"}, "service_status": {}}, [], set()
+
+
 def test_preflight_returns_immediately_and_tracks_the_request(monkeypatch):
     """The hub can poll the same preflight while its lock wait runs."""
     monkeypatch.setattr(pve_cmds, "_preflight_task", None)
     monkeypatch.setattr(pve_cmds, "_preflight_id", "")
     monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _online_ha)
     request_id = "1" * 32
 
     async def scenario():
@@ -621,7 +627,7 @@ def test_preflight_returns_immediately_and_tracks_the_request(monkeypatch):
         monkeypatch.setattr(pve_cmds, "_cluster_view", cluster_view)
         monkeypatch.setattr(pve_cmds, "cluster_info", cluster_info)
         start = await pve_cmds.node_maintenance(f"preflight-start:{request_id}")
-        assert start == {"status": "SUCCESS", "preflight": "running",
+        assert start == {"status": "SUCCESS", "preflight": "running", "busy": False,
                          "node": "pve1", "cluster": "lab", "nodes": ["pve1", "pve2"]}
         wrong = await pve_cmds.node_maintenance(f"preflight-status:{'2' * 32}")
         assert wrong["status"] == "ERROR"
@@ -640,6 +646,7 @@ def test_preflight_unlock_needs_an_expired_lock_and_fresh_grant(monkeypatch):
     monkeypatch.setattr(pve_cmds, "_preflight_cancelled", False)
     monkeypatch.setattr(pve_cmds, "_preflight_unlock_pending", False)
     monkeypatch.setattr(pve_cmds, "_preflight_unlock_granted", False)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _online_ha)
     request_id = "1" * 32
 
     async def topology():
@@ -726,8 +733,14 @@ def test_preflight_enable_checks_locks_during_drain(monkeypatch, tmp_path):
     async def topology():
         return "pve1", True
 
+    reads = []
+
     async def ha(_node):
-        return {"node_status": {"pve1": "maintenance"}}, [], set()
+        # The preflight enable must read every member online right before the ha-manager change;
+        # the post-enable read then shows this node in maintenance.
+        reads.append(1)
+        state = "online" if len(reads) == 1 else "maintenance"
+        return {"node_status": {"pve1": state, "pve2": "online"}}, [], set()
 
     async def no_guests(*_args):
         return []
@@ -932,11 +945,21 @@ def test_unresolved_ha_shutdown_is_not_restarted(monkeypatch, tmp_path):
     assert calls == [] and pve_cmds._load_shutdown() == records
 
 
-def test_ha_restart_is_left_to_proxmox(monkeypatch, tmp_path):
-    """Maintenance exit leaves HA to restart and rebalance its own guest."""
+def test_ha_guest_record_is_dropped_only_when_live_ha_reads_started(monkeypatch, tmp_path):
+    """An HA-stopped guest is restored by HA, never by hand: its record goes only when a live
+    HA read shows the service started."""
     monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
     pve_cmds._save_shutdown([{"vmid": 200, "kind": "qemu", "ha_phase": "stopped"}])
     calls = []
+
+    async def topology():
+        return "pve1", True
+
+    async def ha(_node):
+        return {"node_status": {"pve1": "online", "pve2": "online"},
+                "service_status": {"vm:200": {"node": "pve1", "state": "started"}}}, [], set()
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", ha)
     monkeypatch.setattr(pve_cmds, "_run", _restart_run(calls, statuses={200: "running"}))
     started, failures = asyncio.run(pve_cmds._restart_shutdown_guests())
     assert started == [] and failures == []
@@ -1854,3 +1877,114 @@ def test_disable_during_pre_persist_blocker_check_writes_no_intent(monkeypatch, 
     assert len(checks) == 2
     assert not [c for c in calls if c[0] == "qm" and c[1] in ("shutdown", "stop")]
     assert pve_cmds._load_shutdown() == []
+
+
+# ---- a guest that migrates away mid-drain: skip only on a fresh proof that it left ----
+
+_PCI_CONF = "memory: 2048\nhostpci0: 0000:03:00.0\n"
+
+
+def _moving_run(calls, first_rows, later):
+    """Fake ``_run`` for a 2-node cluster. The first qemu list on pve1 is ``first_rows``; later
+    reads return ``later``, or are unreadable (rc 1) when ``later`` is None. Every other command
+    succeeds. Records every argv."""
+    qemu_reads = []
+
+    async def _run(argv, **_kw):
+        calls.append(argv)
+        if argv[0] == "pvesh":
+            if argv[2] == "/nodes/pve1/qemu":
+                qemu_reads.append(argv)
+                if len(qemu_reads) == 1:
+                    return 0, json.dumps(first_rows).encode(), b""
+                if later is None:
+                    return 1, b"", b"boom"
+                return 0, json.dumps(later).encode(), b""
+            out = {"/cluster/status": [CLUSTER[0], CLUSTER[1], {**CLUSTER[2], "online": 1}],
+                   "/nodes/pve1/lxc": [], "/cluster/ha/status/manager_status": EMPTY_HA}.get(argv[2], [])
+            return 0, json.dumps(out).encode(), b""
+        return 0, b"", b""
+    return _run
+
+
+async def _absent_config(_vmid, _kind):
+    """A qemu config that reads as absent (the guest may have migrated away)."""
+    return ""
+
+
+def test_drain_skips_a_guest_proven_to_have_left_during_its_config_read(monkeypatch, tmp_path):
+    """Missing config plus a fresh local list without the guest: skipped, and nothing touches it."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", _absent_config)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _moving_run(calls, [{"vmid": 200, "status": "running"}], []))
+    asyncio.run(pve_cmds._drain_node("pve1", True, set()))
+    assert not [c for c in calls if c[0] in ("qm", "pct")], calls
+    assert pve_cmds._load_shutdown() == []
+
+
+def test_drain_skips_a_stopped_local_guest_with_missing_config(monkeypatch, tmp_path):
+    """A guest that is stopped locally is no longer running here: it needs no migration or shutdown,
+    so a missing config is skipped with no VM mutation (a still-running one fails closed, below)."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", _absent_config)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _moving_run(calls, [{"vmid": 200, "status": "running"}],
+                                                      [{"vmid": 200, "status": "stopped"}]))
+    asyncio.run(pve_cmds._drain_node("pve1", True, set()))
+    assert not [c for c in calls if c[0] in ("qm", "pct")], calls
+    assert pve_cmds._load_shutdown() == []
+
+
+@pytest.mark.parametrize("later", [[{"vmid": 200, "status": "running"}], None],
+                         ids=["still-local", "unreadable-lookup"])
+def test_drain_missing_config_still_fails_closed_unless_departure_is_proven(monkeypatch, tmp_path, later):
+    """Missing config with the guest still local, or an unreadable re-read, keeps the fail-closed error."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", _absent_config)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _moving_run(calls, [{"vmid": 200, "status": "running"}], later))
+    with pytest.raises(pve_cmds.PveError, match="cannot read the live config of qemu 200"):
+        asyncio.run(pve_cmds._drain_node("pve1", True, set()))
+    assert not [c for c in calls if c[0] in ("qm", "pct")], calls
+@pytest.mark.parametrize("later,expect", [([], "skip"), ([{"vmid": 200, "status": "running"}], "still-local"),
+                                          (None, "unreadable-lookup")],
+                         ids=["departed", "still-local", "unreadable-lookup"])
+def test_ha_pci_missing_config_skips_only_a_proven_departure(monkeypatch, tmp_path, later, expect):
+    """The HA PCI drain treats missing config the same way: only a fresh local list proves the move."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", _absent_config)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _moving_run(calls, [{"vmid": 200, "status": "running"}], later))
+    if expect == "skip":
+        asyncio.run(pve_cmds._drain_ha_pci("pve1", {200}))
+    else:
+        with pytest.raises(pve_cmds.PveError, match="cannot read the live config of qemu 200"):
+            asyncio.run(pve_cmds._drain_ha_pci("pve1", {200}))
+    assert not [c for c in calls if c[0] in ("qm", "pct")], calls
+
+
+async def _ha_moved_to_pve2(_node):
+    """HA reads vm:200 as started on pve2 (a peer), with this node online and no HA guest here."""
+    return ({"node_status": {"pve1": "online", "pve2": "online"},
+             "service_status": {"vm:200": {"node": "pve2", "state": "started"}}}, [], {200})
+
+
+@pytest.mark.parametrize("later,expect", [([], "skip"), ([{"vmid": 200, "status": "running"}], "raise")],
+                         ids=["proven-left", "still-local"])
+def test_ha_moved_guest_is_skipped_only_when_a_fresh_list_shows_it_left(monkeypatch, tmp_path, later, expect):
+    """HA says the guest is on a peer: skip only when the local list confirms it left; otherwise keep the error."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+
+    async def _pci(_vmid, _kind):
+        return _PCI_CONF
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", _pci)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_moved_to_pve2)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _moving_run(calls, [{"vmid": 200, "status": "running"}], later))
+    if expect == "skip":
+        asyncio.run(pve_cmds._drain_ha_pci("pve1", {200}))
+    else:
+        with pytest.raises(pve_cmds.PveError, match="HA resource moved; drain stopped"):
+            asyncio.run(pve_cmds._drain_ha_pci("pve1", {200}))
+    assert not [c for c in calls if c[0] in ("qm", "pct")], calls

@@ -111,6 +111,8 @@ Commands routed and processed by `src/proxmox_spoke.py`:
 | `PXMX_CREATE_VM` | Hub → Spoke → Agent | Creates and configures a new QEMU virtual machine from an ISO image. |
 | `PXMX_NODE_MAINTENANCE` | Hub → Spoke (`SPOKE_RELAY`) → Agent | `{node, enable}`: runs `ha-manager crm-command node-maintenance enable\|disable <node>` (argv, no shell) for a member of the agent's cluster. The node name must match `^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$`. |
 | `PXMX_NODE_REBOOT` | Hub → Spoke (`SPOKE_RELAY`) → Agent | `{node}`: reboots a cluster member that is in HA maintenance mode. Re-checks live and refuses unless the HA status shows the node in maintenance and no guest is running on it (it does not drain guests itself). This host reboots via `shutdown -r +1`; another node via `pvesh create /nodes/<node>/status --command reboot` (argv, no shell). Same node-name rule. |
+| `OS_UPDATE_CHECK` | Hub → Spoke → Agent | Clustered hosts report live `maintenance_status` (`status`, `maintenance`, `draining`, `busy`) and advertise `maintenance-safety-v1`; unreadable maintenance state remains an error, not a clear state. |
+| `OS_MAINTENANCE` | Hub → Spoke → Agent | Cluster preflight requires every member HA `online`; disable confirms local HA `online` before restoring guests. HA guests are never started by hand; their shutdown records remain until live HA verifies their service `started`. Unverified recovery stops the roll. Completed patch, maintenance and reboot replies wake the existing telemetry loop immediately. See canonical `lm/docs/pxmx.md`. |
 | `INSTALL_CERT` | Hub → Spoke → Agent | Relays TLS certificate and private key to agent for local `pveproxy` installation. |
 | `VNC_START` | Hub → Spoke → Agent | Establishes authenticated noVNC console session, returning VNC ticket. |
 | `VNC_FRAME_DOWN` | Hub → Spoke → Agent | Relays browser input frames to node VNC session. |
@@ -124,6 +126,8 @@ Commands routed and processed by `src/proxmox_spoke.py`:
 ## Agent Commands Reference Table
 
 Commands handled by `agent/src/agent.py` on the Proxmox host:
+
+Fresh running-inventory verification covers the changed missing-configuration and changed-HA-owner drain error paths, not every pre-existing drain race. The unchanged readable-configuration external-stop race is tracked separately in [#292](https://github.com/lbockenstedt/pxmx/issues/292); aggregate disable deadlines are tracked in [#291](https://github.com/lbockenstedt/pxmx/issues/291).
 
 | Command | Handler / Subsystem | Description |
 | :--- | :--- | :--- |
