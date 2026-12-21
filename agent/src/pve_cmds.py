@@ -1100,18 +1100,24 @@ async def _wait_local_ha_online(node: str) -> Optional[Dict[str, Any]]:
         await asyncio.sleep(_HA_ONLINE_POLL_S)
 
 
-async def _proven_departed(node: str, vmid: int, kind: str) -> bool:
+async def _no_longer_running_locally(node: str, vmid: int, kind: str) -> bool:
     """True only when a fresh local guest list shows guest ``kind``/``vmid`` is no longer running
-    on ``node``. Missing or empty config alone never proves a move, and an unreadable list
-    proves nothing, so the caller keeps its fail-closed error."""
+    on ``node`` (moved away or stopped; a stopped guest needs no migration or shutdown). Missing
+    or empty config alone never proves this, and an unreadable list proves nothing, so the
+    caller keeps its fail-closed error."""
     try:
         return (vmid, kind) not in await _running_guests(node, set())
     except PveError:
         return False
 
 
-async def _cluster_view(expect_node: Optional[str] = None) -> Tuple[str, bool, List[str]]:
+async def _cluster_view(expect_node: Optional[str] = None, *,
+                        require_online_peers: bool = False) -> Tuple[str, bool, List[str]]:
     """``(local node name, clustered, online peer names)`` from ONE ``/cluster/status`` read.
+
+    By default offline peers are filtered out (drain migration only targets online peers). With
+    ``require_online_peers`` a peer whose topology row says ``online: 0`` is refused instead, so
+    a caller that promises "every other node is online" never silently omits one.
 
     Fail-closed: raises PveError when the read fails or is malformed, has an unknown row,
     has no single named local node, is ambiguous, or (with ``expect_node``) names another
@@ -1149,6 +1155,8 @@ async def _cluster_view(expect_node: Optional[str] = None) -> Tuple[str, bool, L
                            "online flag; nothing changed")
         if online in (1, True):
             peers.append(pname)
+        elif require_online_peers:
+            raise PveError(f"cluster status shows {pname} offline; nothing changed")
     return name, clustered, sorted(peers)
 
 
@@ -1442,8 +1450,9 @@ async def _drain_ha_pci(node: str, managed: Set[int], *, check_locks: bool = Fal
         text = await _vm_config_text(vmid, kind)
         if text is None or not _live_config_text(text).strip():
             # An empty config can mean the guest migrated away since the snapshot above.
-            if await _proven_departed(node, vmid, kind):
-                logger.warning("maintenance: qemu %s left %s during the drain; skipped", vmid, node)
+            if await _no_longer_running_locally(node, vmid, kind):
+                logger.warning("maintenance: qemu %s is no longer running on %s during the drain; skipped",
+                               vmid, node)
                 continue
             raise PveError(f"cannot read the live config of qemu {vmid}; drain stopped")
         if not _has_pci_passthrough(text):
@@ -1459,8 +1468,9 @@ async def _drain_ha_pci(node: str, managed: Set[int], *, check_locks: bool = Fal
                 raise PveError(f"vm:{vmid}: HA resource disappeared; drain stopped")
             service = ms["service_status"].get(f"vm:{vmid}", {})
             if service.get("node") != node:
-                # HA says the guest is elsewhere: skip it only when a fresh local list shows it left.
-                if await _proven_departed(node, vmid, kind):
+                # HA says the guest is elsewhere: skip it only when a fresh local list shows it is
+                # no longer running here.
+                if await _no_longer_running_locally(node, vmid, kind):
                     moved = True
                     break
                 raise PveError(f"vm:{vmid}: HA resource moved; drain stopped")
@@ -1547,8 +1557,9 @@ async def _drain_node(node: str, clustered: bool, skip: Set[int], *,
             text = await _vm_config_text(vmid, "qemu")
             if text is None or not _live_config_text(text).strip():
                 # An empty config can mean the guest migrated away since the snapshot above.
-                if await _proven_departed(node, vmid, kind):
-                    logger.warning("maintenance: qemu %s left %s during the drain; skipped", vmid, node)
+                if await _no_longer_running_locally(node, vmid, kind):
+                    logger.warning("maintenance: qemu %s is no longer running on %s during the drain; "
+                                   "skipped", vmid, node)
                     continue
                 raise PveError(f"cannot read the live config of qemu {vmid}; drain stopped")
             passthrough = _has_pci_passthrough(text)
@@ -1800,7 +1811,7 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
         # Read the current non-target peers before the HA state, so the check below uses this topology.
         peers: List[str] = []
         if action == "enable" and not preflight_enable:
-            _, _, peers = await _cluster_view(node)
+            _, _, peers = await _cluster_view(node, require_online_peers=True)
         # Preflight: the HA state must read cleanly BEFORE ha-manager changes anything.
         # Malformed HA data raises here, so no state change is issued and no drain starts.
         pre_ms = (await _ha_state(node))[0]

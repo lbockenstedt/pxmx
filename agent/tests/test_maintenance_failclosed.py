@@ -738,6 +738,38 @@ def test_direct_enable_refuses_when_a_non_target_peer_is_not_online(monkeypatch,
     assert _side_effects(calls) == [], calls
 
 
+@pytest.mark.parametrize("ha_peer", ["online", "maintenance", "unknown", None],
+                         ids=["ha-online", "ha-maintenance", "ha-unknown", "ha-missing"])
+def test_direct_enable_refuses_a_topology_offline_peer_whatever_ha_says(monkeypatch, ha_peer):
+    """A peer the topology reads online=0 is refused, never silently filtered out, so the
+    all-non-target-peers-online promise holds before ha-manager or any guest action."""
+    rows = [CLUSTER_ROWS[0], CLUSTER_ROWS[1], {**CLUSTER_ROWS[2], "online": 0}]
+    states = {"pve1": "online"}
+    if ha_peer is not None:
+        states["pve2"] = ha_peer
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _recorder({"/cluster/status": (0, rows)}, calls))
+    monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
+    monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([states]))
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
+    with pytest.raises(pve_cmds.PveError, match="offline"):
+        asyncio.run(pve_cmds.node_maintenance("enable"))
+    assert _side_effects(calls) == [], calls
+
+
+@pytest.mark.parametrize("peer_online", [0, 1])
+def test_cluster_view_filters_offline_peers_by_default_and_refuses_them_on_request(monkeypatch, peer_online):
+    """The default view keeps returning online-only migration peers; require_online_peers refuses."""
+    rows = [CLUSTER_ROWS[0], CLUSTER_ROWS[1], {**CLUSTER_ROWS[2], "online": peer_online}]
+    monkeypatch.setattr(pve_cmds, "_run", _recorder({"/cluster/status": (0, rows)}, []))
+    assert asyncio.run(pve_cmds._cluster_view("pve1"))[2] == (["pve2"] if peer_online else [])
+    if peer_online:
+        assert asyncio.run(pve_cmds._cluster_view("pve1", require_online_peers=True))[2] == ["pve2"]
+    else:
+        with pytest.raises(pve_cmds.PveError, match="offline"):
+            asyncio.run(pve_cmds._cluster_view("pve1", require_online_peers=True))
+
+
 # ---- a disable that is not verified or not complete keeps its failure and records ----
 
 async def _failed_drain():

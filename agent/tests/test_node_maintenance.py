@@ -1923,6 +1923,19 @@ def test_drain_skips_a_guest_proven_to_have_left_during_its_config_read(monkeypa
     assert pve_cmds._load_shutdown() == []
 
 
+def test_drain_skips_a_stopped_local_guest_with_missing_config(monkeypatch, tmp_path):
+    """A guest that is stopped locally is no longer running here: it needs no migration or shutdown,
+    so a missing config is skipped with no VM mutation (a still-running one fails closed, below)."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
+    monkeypatch.setattr(pve_cmds, "_vm_config_text", _absent_config)
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _moving_run(calls, [{"vmid": 200, "status": "running"}],
+                                                      [{"vmid": 200, "status": "stopped"}]))
+    asyncio.run(pve_cmds._drain_node("pve1", True, set()))
+    assert not [c for c in calls if c[0] in ("qm", "pct")], calls
+    assert pve_cmds._load_shutdown() == []
+
+
 @pytest.mark.parametrize("later", [[{"vmid": 200, "status": "running"}], None],
                          ids=["still-local", "unreadable-lookup"])
 def test_drain_missing_config_still_fails_closed_unless_departure_is_proven(monkeypatch, tmp_path, later):
