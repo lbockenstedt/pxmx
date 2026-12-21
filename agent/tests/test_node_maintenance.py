@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+import ha_proof_fixtures as hf
+
 os.environ.setdefault("LM_DEP_GUARD_DISABLE", "1")
 SRC = Path(__file__).resolve().parent.parent / "src"
 _pkg = types.ModuleType("pxmx_agent_src_nm")
@@ -33,26 +35,40 @@ pve_cmds = _load("pve_cmds")
 CLUSTER = [{"type": "cluster", "name": "lab"},
            {"type": "node", "name": "pve1", "local": 1, "online": 1},
            {"type": "node", "name": "pve2", "local": 0, "online": 1}]
-MANAGER = {"manager_status": {
-    "node_status": {"pve1": "maintenance", "pve2": "online"},
-    "service_status": {"vm:100": {"node": "pve1", "state": "migrate"},
+MANAGER = hf.HAFrames({"pve1": "maintenance", "pve2": "online"},
+                      {"vm:100": {"node": "pve1", "state": "migrate"},
                        "vm:101": {"node": "pve2", "state": "started"},
-                       "vm:102": {"node": "pve1", "state": "stopped"}}}}
+                       "vm:102": {"node": "pve1", "state": "stopped"}})
 
 
 # A valid HA status with no HA services: the answer a healthy, idle cluster gives.
 # Fakes that don't care about HA use it, because an unset (empty) reply is unreadable.
-EMPTY_HA = {"manager_status": {"node_status": {"pve1": "online", "pve2": "online"},
-                               "service_status": {}}}
+EMPTY_HA = hf.HAFrames({"pve1": "online", "pve2": "online"}, {})
 
 
 def _fake_run(outputs, calls):
+    """A pve_cmds._run stand-in keyed by pvesh path (or argv[0]). The native HA frame follows the last
+    valid manager sample unless the test supplies its own."""
+    hf.reset()
+
     async def _run(argv, **_kw):
         calls.append(argv)
         key = argv[2] if argv[0] == "pvesh" else argv[0]
-        rc, out = outputs.get(key, (0, ""))
+        default = hf.answer(hf.queue_answer) if key == hf.QUEUE_KEY else (0, "")
+        rc, out = hf.answer(outputs.get(key, default))
         return rc, (out if isinstance(out, str) else json.dumps(out)).encode(), b"boom"
     return _run
+
+
+@pytest.fixture(autouse=True)
+def _ha_boot_and_journals(monkeypatch, tmp_path):
+    """Isolate the journal and intent files and treat HA startup as already verified; the boot
+    verifier itself is exercised in test_maintenance_ha_proof.py."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "pve_maintenance.json")
+    monkeypatch.setattr(pve_cmds, "_ha_boot_verified", True)
+    monkeypatch.setattr(pve_cmds, "_ha_boot_task", None)
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_TIMEOUT_S", 1)  # fail fast, never a real 40 s wait
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0.01)
 
 
 async def _noop_drain(*_a):
@@ -66,15 +82,17 @@ def test_cluster_info_only_for_multi_node_clusters(monkeypatch):
     standalone = [{"type": "node", "name": "pve1", "local": 1}]
     monkeypatch.setattr(pve_cmds, "_run", _fake_run({"/cluster/status": (0, standalone)}, calls))
     assert asyncio.run(pve_cmds.cluster_info()) == {}
+    # An unreadable topology is never a verified standalone host: it raises instead of returning {}.
     monkeypatch.setattr(pve_cmds, "_run", _fake_run({"/cluster/status": (1, "")}, calls))
-    assert asyncio.run(pve_cmds.cluster_info()) == {}
+    with pytest.raises(pve_cmds.PveError):
+        asyncio.run(pve_cmds.cluster_info())
 
 
 def test_maintenance_enable_reports_ha_guests_still_on_the_node(monkeypatch):
     calls = []
     monkeypatch.setattr(pve_cmds, "_run", _fake_run({
         "/cluster/status": (0, CLUSTER),
-        "/cluster/ha/status/manager_status": (0, MANAGER),
+        "/cluster/ha/status/manager_status": MANAGER.manager,
         "/nodes/pve1/qemu": (0, []), "/nodes/pve1/lxc": (0, [])}, calls))
     monkeypatch.setattr(pve_cmds, "_drain_node", _noop_drain)
     r = asyncio.run(pve_cmds.node_maintenance("enable"))
@@ -92,7 +110,7 @@ def test_status_counts_running_ha_guests_even_when_ha_reports_inactive(
     monkeypatch.setattr(pve_cmds, "_drain_abort", False)
 
     async def topology():
-        return "pve1", True
+        return "pve1", True, ["pve1", "pve2"]
 
     async def ha(_node):
         return ({"node_status": {"pve1": "maintenance"}},
@@ -115,7 +133,7 @@ def test_status_reports_drain_failure_that_finishes_during_status_read(monkeypat
     monkeypatch.setattr(pve_cmds, "_drain_abort", False)
 
     async def topology():
-        return "pve1", True
+        return "pve1", True, ["pve1", "pve2"]
 
     async def guests(_node):
         return []
@@ -147,7 +165,7 @@ def test_status_reports_drain_failure_that_finishes_during_status_read(monkeypat
 def test_maintenance_failure_and_bad_action(monkeypatch):
     calls = []
     monkeypatch.setattr(pve_cmds, "_run", _fake_run({
-        "/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": (0, EMPTY_HA),
+        "/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": EMPTY_HA.manager,
         "ha-manager": (2, "")}, calls))
     r = asyncio.run(pve_cmds.node_maintenance("disable"))
     assert r["status"] == "ERROR" and "boom" in r["message"]
@@ -190,6 +208,8 @@ def test_drain_migrates_then_shuts_down_what_cannot_move(monkeypatch, tmp_path):
 
     async def _run(argv, **_kw):
         calls.append(argv)
+        if argv[0] == hf.QUEUE_KEY:
+            return 0, hf.queue_answer()[1].encode(), b""
         if argv[0] == "pvesh":
             out = {"/cluster/status": [CLUSTER[0], CLUSTER[1], {**CLUSTER[2], "online": 1}],
                    "/nodes/pve1/qemu": [{"vmid": 200, "status": "running"},
@@ -341,10 +361,13 @@ def _qemu_drain_run(calls, qemu_rows, failing=(), cluster_rows=None):
 
     async def _run(argv, **_kw):
         calls.append(argv)
+        if argv[0] == hf.QUEUE_KEY:
+            return 0, hf.queue_answer()[1].encode(), b""
         if argv[0] == "pvesh":
             out = {"/cluster/status": cluster_rows,
                    "/nodes/pve1/qemu": qemu_rows, "/nodes/pve1/lxc": [],
-                   "/cluster/ha/status/manager_status": EMPTY_HA}.get(argv[2], [])
+                   **hf.bodies(EMPTY_HA)}.get(argv[2], [])
+            out = out() if callable(out) else out
             return 0, json.dumps(out).encode(), b""
         rc = 1 if any(argv[:len(p)] == list(p) for p in failing) else 0
         return rc, b"", b""
@@ -614,7 +637,7 @@ def test_preflight_returns_immediately_and_tracks_the_request(monkeypatch):
             await release.wait()
 
         async def topology():
-            return "pve1", True
+            return "pve1", True, ["pve1", "pve2"]
 
         async def cluster_view(_node):
             return "pve1", True, ["pve2"]
@@ -628,7 +651,8 @@ def test_preflight_returns_immediately_and_tracks_the_request(monkeypatch):
         monkeypatch.setattr(pve_cmds, "cluster_info", cluster_info)
         start = await pve_cmds.node_maintenance(f"preflight-start:{request_id}")
         assert start == {"status": "SUCCESS", "preflight": "running", "busy": False,
-                         "node": "pve1", "cluster": "lab", "nodes": ["pve1", "pve2"]}
+                         "node": "pve1", "cluster": "lab", "nodes": ["pve1", "pve2"],
+                         "maintenance_safety_v2": True}
         wrong = await pve_cmds.node_maintenance(f"preflight-status:{'2' * 32}")
         assert wrong["status"] == "ERROR"
         release.set()
@@ -650,7 +674,7 @@ def test_preflight_unlock_needs_an_expired_lock_and_fresh_grant(monkeypatch):
     request_id = "1" * 32
 
     async def topology():
-        return "pve1", True
+        return "pve1", True, ["pve1", "pve2"]
 
     async def cluster_view(_node):
         return "pve1", True, ["pve2"]
@@ -731,7 +755,7 @@ def test_preflight_enable_checks_locks_during_drain(monkeypatch, tmp_path):
         return []
 
     async def topology():
-        return "pve1", True
+        return "pve1", True, ["pve1", "pve2"]
 
     reads = []
 
@@ -807,13 +831,14 @@ def _drain_guard_run(calls, services):
     then every service reads ``stopped``, as the real ha-manager does after a graceful shutdown."""
     async def _run(argv, **_kw):
         calls.append(argv)
+        if argv[0] == hf.QUEUE_KEY:
+            return 0, hf.queue_answer()[1].encode(), b""
         if argv[0] != "pvesh":
             return 0, b"", b""
-        if argv[2] == "/cluster/ha/status/manager_status":
+        if argv[2] == hf.MANAGER_PATH:
             done = any(c[:2] == ["qm", "shutdown"] for c in calls)
             svc = {sid: ({**sv, "state": "stopped"} if done else sv) for sid, sv in services.items()}
-            out = {"manager_status": {"node_status": {"pve1": "maintenance", "pve2": "online"},
-                                      "service_status": svc}}
+            out = hf.HAFrames({"pve1": "maintenance", "pve2": "online"}, svc).manager()[1]
         else:
             out = {"/cluster/status": CLUSTER,
                    "/nodes/pve1/qemu": [{"vmid": 200, "status": "running"},
@@ -953,7 +978,7 @@ def test_ha_guest_record_is_dropped_only_when_live_ha_reads_started(monkeypatch,
     calls = []
 
     async def topology():
-        return "pve1", True
+        return "pve1", True, ["pve1", "pve2"]
 
     async def ha(_node):
         return {"node_status": {"pve1": "online", "pve2": "online"},
@@ -1143,9 +1168,11 @@ def _restart_run(calls, statuses=None, start_rc=0, cluster_rows=None):
 
     async def _run(argv, **_kw):
         calls.append(argv)
+        if argv[0] == hf.QUEUE_KEY:
+            return 0, hf.queue_answer()[1].encode(), b""
         if argv[0] == "pvesh":
-            out = {"/cluster/status": cluster_rows or [],
-                   "/cluster/ha/status/manager_status": EMPTY_HA}.get(argv[2], [])
+            out = {"/cluster/status": cluster_rows or [], **hf.bodies(EMPTY_HA)}.get(argv[2], [])
+            out = out() if callable(out) else out
             return 0, json.dumps(out).encode(), b""
         if argv[1] == "status":
             return 0, f"status: {statuses.get(int(argv[2]), 'stopped')}\n".encode(), b""
@@ -1892,6 +1919,8 @@ def _moving_run(calls, first_rows, later):
 
     async def _run(argv, **_kw):
         calls.append(argv)
+        if argv[0] == hf.QUEUE_KEY:
+            return 0, hf.queue_answer()[1].encode(), b""
         if argv[0] == "pvesh":
             if argv[2] == "/nodes/pve1/qemu":
                 qemu_reads.append(argv)
@@ -1901,7 +1930,8 @@ def _moving_run(calls, first_rows, later):
                     return 1, b"", b"boom"
                 return 0, json.dumps(later).encode(), b""
             out = {"/cluster/status": [CLUSTER[0], CLUSTER[1], {**CLUSTER[2], "online": 1}],
-                   "/nodes/pve1/lxc": [], "/cluster/ha/status/manager_status": EMPTY_HA}.get(argv[2], [])
+                   "/nodes/pve1/lxc": [], **hf.bodies(EMPTY_HA)}.get(argv[2], [])
+            out = out() if callable(out) else out
             return 0, json.dumps(out).encode(), b""
         return 0, b"", b""
     return _run
