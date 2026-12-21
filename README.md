@@ -127,6 +127,8 @@ Commands routed and processed by `src/proxmox_spoke.py`:
 
 Commands handled by `agent/src/agent.py` on the Proxmox host:
 
+Fresh running-inventory verification covers the changed missing-configuration and changed-HA-owner drain error paths, not every pre-existing drain race. The unchanged readable-configuration external-stop race is tracked separately in [#292](https://github.com/lbockenstedt/pxmx/issues/292); aggregate disable deadlines are tracked in [#291](https://github.com/lbockenstedt/pxmx/issues/291).
+
 | Command | Handler / Subsystem | Description |
 | :--- | :--- | :--- |
 | `UPDATE_CONFIG` | `agent.py` / `managed_crontab` | Updates agent runtime settings, reconciles crontabs, and toggles CS loops. |
