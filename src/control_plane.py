@@ -244,6 +244,32 @@ class PxmxControlPlane(AgentHostingControlPlane):
         if "pxmx" in self.modules and hasattr(self.modules["pxmx"], "telemetry_cache"):
             self.modules["pxmx"].telemetry_cache[agent_id] = data
 
+    async def handle_system_command(self, cmd_type: str, data: Dict[str, Any]) -> Any:
+        """Route AGENT_OS_MAINTENANCE through the pxmx maintenance guard.
+
+        The shared mixin relays OS_MAINTENANCE straight to the agent, which skips
+        the per-module enable lock and the cluster checks that manual enables use.
+        Here every OS_MAINTENANCE action goes through ``_forward_agent_command``, so
+        OS and manual enables share one guard. Other system commands are delegated
+        unchanged. The payload is rebuilt here, so a caller's ``_maintenance_guarded``
+        marker is never forwarded or trusted.
+        """
+        # Every other system command keeps the shared behaviour.
+        if cmd_type != "AGENT_OS_MAINTENANCE":
+            return await super().handle_system_command(cmd_type, data)
+        # Fail closed: without the pxmx guard no enable may be sent.
+        module = self.modules.get("pxmx")
+        forward = getattr(module, "_forward_agent_command", None)
+        if not callable(forward):
+            return {"status": "ERROR", "maintenance_maybe_enabled": False,
+                    "message": "pxmx maintenance guard unavailable; no enable was sent"}
+        # Only the action is forwarded; status and disable take the non-mutex path in the guard.
+        resp = await forward(data.get("agent_id"), "OS_MAINTENANCE",
+                             {"action": data.get("action") or "status"})
+        if isinstance(resp, dict):
+            return resp
+        return {"status": "ERROR", "message": "no response from agent"}
+
     # ── Spoke startup ─────────────────────────────────────────────────────────
 
     async def run(self):
