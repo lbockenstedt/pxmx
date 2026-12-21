@@ -11,8 +11,9 @@ the canonical VM identity key.
 
 # asyncio queries agents in parallel; logging reports routing problems.
 import asyncio
+import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Import BaseSpoke from the flat deploy layout, or from the repo layout in development.
 try:
@@ -137,6 +138,190 @@ class ProxmoxSpoke(BaseSpoke):
         # Host-shell (xterm terminal): session_id → agent_id (same pattern as
         # vnc_sessions), so SHELL_IN/RESIZE/DISCONNECT route to the owning agent.
         self.shell_sessions: Dict[str, str] = {}
+        self._maintenance_enable_lock = asyncio.Lock()
+
+    async def _maintenance_cluster_view(self, agent_id: str, status: Dict[str, Any]
+                                         ) -> Tuple[str, bool, List[str]]:
+        """Use fresh v2 topology, or a read-only native probe for a legacy singleton."""
+        if status.get("maintenance_safety_v2") is True:
+            members, clustered = status.get("cluster_members"), status.get("clustered")
+            local = status.get("node")
+        else:
+            # A stats fallback can omit offline peers; only /cluster/status proves standalone.
+            reply = await self.control_plane.send_to_agent(
+                "RUN_COMMAND",
+                {"command": "pvesh get /cluster/status --output-format json",
+                 "allow_shell": True, "timeout": 4},
+                agent_id=agent_id, timeout=5)
+            if not pve_cmd_builder.runner_ok(reply):
+                raise RuntimeError("the owning agent's cluster topology is unreadable")
+            if pve_cmd_builder._runner_dict(reply).get("truncated") is True:
+                raise RuntimeError("the owning agent's cluster topology is incomplete")
+            rows = json.loads(pve_cmd_builder.runner_stdout(reply))
+            if (not isinstance(rows, list) or any(not isinstance(row, dict)
+                    or row.get("type") not in ("node", "cluster") for row in rows)):
+                raise RuntimeError("the owning agent's cluster topology is malformed")
+            nodes = [row for row in rows if row["type"] == "node"]
+            clusters = [row for row in rows if row["type"] == "cluster"]
+            locals_ = [row for row in nodes if type(row.get("local")) in (int, bool)
+                       and row["local"] == 1]
+            if len(locals_) != 1 or not (len(clusters) == 1 or (not clusters and len(nodes) == 1)):
+                raise RuntimeError("the owning agent's cluster topology is ambiguous")
+            members, clustered, local = [row.get("name") for row in nodes], bool(clusters), locals_[0].get("name")
+        if (type(clustered) is not bool or not isinstance(members, list) or not members
+                or any(not isinstance(name, str) or not name.strip() for name in members)
+                or len(set(members)) != len(members) or local not in members):
+            raise RuntimeError("complete cluster membership is not verified")
+        return local, clustered, members
+
+    async def _forward_maintenance_enable(self, agent_id: Optional[str], command: str,
+                                           data: Dict[str, Any]) -> Dict[str, Any]:
+        """Serialize OS and manual enables; every non-target owner must prove fresh clearance."""
+        if not self.control_plane:
+            return {"status": "ERROR", "maintenance_maybe_enabled": False,
+                    "message": "Control plane not initialised; no enable was sent"}
+        acquired = False
+        forwarded = False
+        try:
+            await asyncio.wait_for(self._maintenance_enable_lock.acquire(), timeout=4)
+            acquired = True
+            agents = self.control_plane.connected_agents or {}
+            if not isinstance(agents, dict) or any(not isinstance(info, dict) for info in agents.values()):
+                raise RuntimeError("the connected agent registry is malformed")
+            if agent_id and agent_id not in agents:
+                raise RuntimeError("the request's owning cluster agent is not connected")
+            if command == "PXMX_NODE_MAINTENANCE":
+                node = str(data.get("node") or "").casefold().split(".")[0]
+                context = agents.get(agent_id, {}).get("cluster_name") if agent_id else None
+                owners = [aid for aid, info in agents.items()
+                          if str(info.get("hostname") or "").casefold().split(".")[0] == node
+                          and (context is None or info.get("cluster_name") == context)]
+                if len(owners) != 1:
+                    raise RuntimeError("the target's unique owning agent is not connected")
+                agent_id = owners[0]
+            if not agent_id or agent_id not in agents:
+                raise RuntimeError("the target's owning agent is not connected")
+            target = await self.control_plane.send_to_agent(
+                "OS_MAINTENANCE", {"action": "status"}, agent_id=agent_id, timeout=5)
+            if not isinstance(target, dict):
+                raise RuntimeError("the owning agent returned no maintenance verdict")
+            local, clustered, members = await self._maintenance_cluster_view(agent_id, target)
+            if str(agents[agent_id].get("hostname") or "").casefold().split(".")[0] != local.casefold().split(".")[0]:
+                raise RuntimeError("the agent's fresh topology does not identify its own host")
+            if not clustered and len(members) == 1 and target.get("maintenance_safety_v2") is not True:
+                if (command != "OS_MAINTENANCE" or target.get("status") != "SUCCESS"
+                        or target.get("maintenance") is not False or target.get("draining") is not False
+                        or ("busy" in target and target["busy"] is not False)):
+                    raise RuntimeError("the legacy standalone host is not verified clear")
+            else:
+                cluster = agents[agent_id].get("cluster_name")
+                if not isinstance(cluster, str) or not cluster:
+                    raise RuntimeError("the owning cluster identity is unavailable")
+                owners = {}
+                for name in members:
+                    matches = [aid for aid, info in agents.items()
+                               if info.get("cluster_name") == cluster
+                               and str(info.get("hostname") or "").casefold().split(".")[0]
+                               == name.casefold().split(".")[0]]
+                    if len(matches) != 1:
+                        raise RuntimeError(f"{name} has no unique connected owning agent")
+                    owners[name] = matches[0]
+
+                async def read_owner(name: str) -> Dict[str, Any]:
+                    """Read every scoped owner's current verdict without serial long waits."""
+                    if owners[name] == agent_id:
+                        return target
+                    return await self.control_plane.send_to_agent(
+                        "OS_MAINTENANCE", {"action": "status"}, agent_id=owners[name], timeout=5)
+
+                replies = await asyncio.gather(*(read_owner(name) for name in members))
+                for name, reply in zip(members, replies):
+                    idempotent = (command == "PXMX_NODE_MAINTENANCE" and name == local
+                                  and isinstance(reply, dict) and reply.get("maintenance") is True)
+                    if (not isinstance(reply, dict) or reply.get("status") != "SUCCESS"
+                            or reply.get("maintenance_safety_v2") is not True
+                            or reply.get("node") != name or reply.get("cluster_members") != members
+                            or reply.get("clustered") is not clustered
+                            or reply.get("busy") is not False or reply.get("draining") is not False
+                            or (not idempotent and (reply.get("maintenance") is not False
+                                or reply.get("maintenance_intent_pending") is not False))):
+                        raise RuntimeError(f"{name} is not verified out of maintenance")
+            payload = {**data, "_maintenance_guarded": True}
+            forwarded = True
+            return await self._send_enable(command, payload, agent_id)
+        except (asyncio.TimeoutError, RuntimeError, ValueError, ConnectionError) as exc:
+            if forwarded:
+                logger.warning("Maintenance enable outcome unknown: %s", exc)
+                return {"status": "ERROR", "maintenance_maybe_enabled": True,
+                        "message": "maintenance enable outcome unknown; verify this host before continuing"}
+            reason = "a safety check did not respond" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            logger.warning("Maintenance enable refused before forwarding: %s", reason)
+            return {"status": "ERROR", "maintenance_maybe_enabled": False,
+                    "message": f"cluster safety verification failed: {reason}; no enable was sent"}
+        finally:
+            if acquired:
+                self._maintenance_enable_lock.release()
+
+    @staticmethod
+    def _maintenance_timeout(command: str) -> float:
+        """Both maintenance protocols allow the verified 40s HA recovery poll; other commands stay unchanged."""
+        return 50.0 if command in ("OS_MAINTENANCE", "PXMX_NODE_MAINTENANCE") else 15.0
+
+    async def _send_enable(self, command: str, payload: Dict[str, Any],
+                           agent_id: Optional[str]) -> Dict[str, Any]:
+        """Send the final enable; once it is on the wire, any failure means the outcome is unknown."""
+        try:
+            reply = await self.control_plane.send_to_agent(
+                command, payload, agent_id=agent_id, timeout=self._maintenance_timeout(command))
+        # Any exception after dispatch (timeout, drop, bug) may still have enabled maintenance.
+        except Exception as exc:
+            logger.warning("Maintenance enable outcome unknown: %s", exc)
+            return self._unknown_enable_outcome()
+        return self._classify_enable_reply(reply)
+
+    @staticmethod
+    def _unknown_enable_outcome() -> Dict[str, Any]:
+        """Reply for an enable whose result is unknown: the host may already be in maintenance."""
+        return {"status": "ERROR", "maintenance_maybe_enabled": True,
+                "message": "maintenance enable outcome unknown; verify this host before continuing"}
+
+    @classmethod
+    def _classify_enable_reply(cls, reply: Any) -> Dict[str, Any]:
+        """Trust a SUCCESS or an explicit bool marker; anything else is unknown, because it was sent."""
+        # A valid SUCCESS passes through unchanged.
+        if isinstance(reply, dict) and reply.get("status") == "SUCCESS":
+            return reply
+        # An exact bool marker is kept: False is the SDK's known pre-dispatch refusal, True is post-dispatch.
+        if isinstance(reply, dict) and isinstance(reply.get("maintenance_maybe_enabled"), bool):
+            return reply
+        # Log only the shape of the reply, never its payload.
+        logger.warning("Maintenance enable reply not verifiable (%s)",
+                       reply.get("status") if isinstance(reply, dict) else type(reply).__name__)
+        # A dict keeps its message but is forced to unknown; a non-dict is unknown outright.
+        if isinstance(reply, dict):
+            return {**reply, "status": "ERROR", "maintenance_maybe_enabled": True}
+        return cls._unknown_enable_outcome()
+
+    async def _forward_agent_command(self, agent_id: Optional[str], command: str,
+                                      data: Dict[str, Any]) -> Dict[str, Any]:
+        """Both relay entrypoints share the guard; status and recovery never wait for enables."""
+        action = data.get("action")
+        if ((command == "OS_MAINTENANCE" and isinstance(action, str)
+             and (action == "enable" or action.startswith("enable-preflight:")))
+                or (command == "PXMX_NODE_MAINTENANCE" and data.get("enable") is True)):
+            return await self._forward_maintenance_enable(agent_id, command, data)
+        if command == "PXMX_NODE_MAINTENANCE" and data.get("enable") is False:
+            # Recover through the owner whenever connected; remote ACK remains the offline fallback.
+            agents = self.control_plane.connected_agents or {}
+            context = agents.get(agent_id, {}).get("cluster_name") if agent_id else None
+            node = str(data.get("node") or "").casefold().split(".")[0]
+            owners = [aid for aid, info in agents.items()
+                      if str(info.get("hostname") or "").casefold().split(".")[0] == node
+                      and (context is None or info.get("cluster_name") == context)]
+            if len(owners) == 1:
+                agent_id = owners[0]
+        return await self.control_plane.send_to_agent(
+            command, data, agent_id=agent_id, timeout=self._maintenance_timeout(command))
 
     @staticmethod
     def _deep_merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -248,7 +433,7 @@ class ProxmoxSpoke(BaseSpoke):
             # the accepted+progress pattern (later phase).
             if command and target and self.control_plane:
                 inner = data.get("data") or {}
-                return await self.control_plane.send_to_agent(command, inner, agent_id=target)
+                return await self._forward_agent_command(target, command, inner)
             return {"status": "ERROR", "error": "Unknown relay command"}
 
         # Per-node CPU/memory stats.
@@ -701,7 +886,7 @@ class ProxmoxSpoke(BaseSpoke):
 
         # Fallback: forward raw command to a specific agent (agent_id in data) or first
         agent_id = data.get("agent_id")
-        return await self.control_plane.send_to_agent(command_type, data, agent_id=agent_id)
+        return await self._forward_agent_command(agent_id, command_type, data)
 
     # ── Agent registry ────────────────────────────────────────────────────────
 
