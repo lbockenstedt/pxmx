@@ -16,6 +16,7 @@ unfiltered ``qm list | awk 'NR>1{print $1}'``.
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -801,21 +802,26 @@ async def _pvesh_json(path: str, timeout: int = 15) -> Any:
 
 
 async def cluster_info() -> Dict[str, Any]:
-    """``{name, node, nodes}`` when this host is a member of a multi-node
-    Proxmox cluster, else ``{}`` (standalone host or pvesh unavailable). Lets
+    """``{name, node, nodes}`` when this host is a member of a configured
+    Proxmox cluster (including a one-member cluster), else ``{}`` only for a verified standalone host. Lets
     the hub's OS-updates module put a clustered node into HA maintenance
     before an auto-reboot."""
+    _, clustered, _ = await _maintenance_topology()
+    if not clustered:
+        return {}
     # Read the cluster status rows.
     rows = await _pvesh_json("/cluster/status")
     if not isinstance(rows, list):
-        return {}
+        raise PveError("cluster inventory is unreadable; host topology is unverified")
     # Find the cluster entry, all nodes, and the local node.
     cluster = next((r for r in rows if r.get("type") == "cluster"), None)
     nodes = [r for r in rows if r.get("type") == "node"]
     local = next((r for r in nodes if r.get("local") in (1, True)), None)
-    # Only report a real multi-node cluster.
-    if not cluster or not local or len(nodes) < 2:
-        return {}
+    # Report any configured cluster, including a one-member one; the topology check already proved it native.
+    if not cluster or not local or len(nodes) < 1:
+        raise PveError("cluster inventory changed or is malformed; host topology is unverified")
+    if not isinstance(cluster.get("name"), str) or not cluster["name"].strip():
+        raise PveError("cluster name is unavailable; host topology is unverified")
     return {"name": str(cluster.get("name") or ""), "node": str(local.get("name") or ""),
             "nodes": len(nodes)}
 
@@ -842,6 +848,8 @@ _drain_task: Optional["asyncio.Task"] = None
 # Set by disable while a drain is active; the drain checks it before each new
 # operation and stops. Reset whenever a new drain starts or a disable completes.
 _drain_abort = False
+_ha_boot_task: Optional["asyncio.Task"] = None
+_ha_boot_verified = False
 
 
 def _valid_record(rec: Any) -> bool:
@@ -963,6 +971,33 @@ def _save_shutdown(items: List[Dict[str, Any]]) -> None:
         raise PveError(f"maintenance state not saved: {e}") from e
 
 
+def _maintenance_intent_path() -> Path:
+    """Keep HA enable ownership separate from the backward-compatible guest journal."""
+    return _MAINT_STATE.with_name(_MAINT_STATE.stem + "_intent.json")
+
+
+def _load_maintenance_intent(node: str) -> bool:
+    """An unreadable ownership record is never evidence that an earlier enable is resolved."""
+    try:
+        data = json.loads(_maintenance_intent_path().read_text())
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise PveError(f"maintenance intent unreadable: {exc}") from exc
+    if (not isinstance(data, dict) or data.get("node") != node
+            or type(data.get("pending")) is not bool):
+        raise PveError("maintenance intent has an unexpected shape")
+    return data["pending"]
+
+
+def _save_maintenance_intent(node: str, pending: bool) -> None:
+    """Reserve before HA enable; only verified disable may resolve the durable reservation."""
+    try:
+        _write_json_durably(_maintenance_intent_path(), {"node": node, "pending": pending})
+    except OSError as exc:
+        raise PveError(f"maintenance intent not saved: {exc}") from exc
+
+
 def _with_intent(items: List[Dict[str, Any]], vmid: int, kind: str) -> List[Dict[str, Any]]:
     """``items`` plus a restart record for guest ``vmid``, saved to disk before the
     caller stops that guest. A guest already recorded is not duplicated and nothing
@@ -985,6 +1020,91 @@ _HA_SERVICE_STATES = frozenset({
 _HA_INACTIVE = frozenset({"stopped", "disabled", "ignored", "error"})
 # An HA service id is exactly "vm:<vmid>" or "ct:<vmid>" with a positive, unpadded vmid.
 _HA_SID_RE = re.compile(r"(vm|ct):([1-9][0-9]{0,8})")
+
+
+def _ha_timestamp_fresh(value: Any, now: float) -> bool:
+    """Require a finite HA timestamp within the existing age and clock-skew bounds."""
+    return (type(value) in (int, float)
+            and now - _HA_STATUS_MAX_AGE_S <= value <= now + 2 and math.isfinite(value))
+
+
+def _ha_node_states(status: Any, now: Optional[float] = None) -> Optional[Dict[str, str]]:
+    """Combine fresh CRM and LRM observations; incomplete local evidence is never online."""
+    now = time.time() if now is None else now
+    ms = status.get("manager_status") if isinstance(status, dict) else None
+    if (not isinstance(ms, dict) or not isinstance(ms.get("node_status"), dict)
+            or not valid_node_name(ms.get("master_node"))
+            or ms["master_node"] not in ms["node_status"]
+            or not isinstance(ms.get("service_status"), dict)
+            or not _ha_timestamp_fresh(ms.get("timestamp"), now)):
+        return None
+    lrms = status.get("lrm_status")
+    lrms = lrms if isinstance(lrms, dict) else {}
+    states: Dict[str, str] = {}
+    for name, crm in ms["node_status"].items():
+        if not valid_node_name(name) or not isinstance(crm, str) or not crm.strip():
+            return None
+        lrm = lrms.get(name)
+        states[name] = "unknown"
+        if not isinstance(lrm, dict) or not _ha_timestamp_fresh(lrm.get("timestamp"), now):
+            continue
+        # Older LRMs omit mode; Proxmox's status API interprets that as active.
+        mode = lrm.get("mode", "active")
+        state = lrm.get("state")
+        if mode not in ("active", "maintenance") or state not in (
+                "active", "maintenance", "wait_for_agent_lock"):
+            continue
+        if crm == "maintenance" or mode == "maintenance" or state == "maintenance":
+            states[name] = "maintenance"
+        elif crm == "online":
+            states[name] = "online"
+    return states
+
+
+async def _queued_maintenance_nodes() -> Set[str]:
+    """Peek at Proxmox's CRM spool without consuming it, including queued disables.
+
+    Older supported PVE releases lack the newer status API flags. The registered CFS reader
+    provides the same native queue on all of them; read_crm_commands must never be called here."""
+    rc, out, _ = await _run([
+        "perl", "-MPVE::HA::Config", "-MJSON", "-e",
+        "print encode_json(PVE::Cluster::cfs_read_file('ha/crm_commands'));"],
+        check=False, timeout=15)
+    if rc != 0:
+        raise PveError("could not read the native HA command queue; maintenance is unverified")
+    try:
+        raw = json.loads(out.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise PveError("native HA command queue is not valid JSON") from exc
+    if not isinstance(raw, str):
+        raise PveError("native HA command queue has an unexpected shape")
+    nodes: Set[str] = set()
+    for line in raw.splitlines():
+        if line.lstrip().startswith("{"):
+            continue  # Proxmox's JSON CRM commands are migrations, not maintenance.
+        tokens = line.split()
+        if not tokens or "node-maintenance" not in tokens[0]:
+            continue
+        if (len(tokens) != 2 or tokens[0] not in (
+                "enable-node-maintenance", "disable-node-maintenance")
+                or not valid_node_name(tokens[1])):
+            raise PveError("native HA command queue contains a malformed maintenance command")
+        nodes.add(tokens[1])
+    return nodes
+
+
+def _ha_requests(ms: Dict[str, Any], queued: Set[str]) -> Dict[str, bool]:
+    """Combine native requested state with the read-only queue; malformed requests never clear."""
+    requests = ms.get("node_request", {})
+    if not isinstance(requests, dict):
+        raise PveError("HA node requests are malformed; maintenance is unverified")
+    for name, request in requests.items():
+        if (not valid_node_name(name) or not isinstance(request, dict)
+                or type(request.get("maintenance", False)) not in (bool, int)
+                or request.get("maintenance", False) not in (0, 1)):
+            raise PveError("HA maintenance request is malformed; maintenance is unverified")
+    return {name: name in queued or bool(requests.get(name, {}).get("maintenance", False))
+            for name in ms["node_status"]}
 
 
 async def _ha_state(node: str) -> Tuple[Dict[str, Any], List[str], Set[int]]:
@@ -1028,6 +1148,22 @@ async def _ha_state(node: str) -> Tuple[Dict[str, Any], List[str], Set[int]]:
         managed.add(int(match.group(2)))
         if sv["node"] == node and state not in _HA_INACTIVE:
             here.append(sid)
+    queued = await _queued_maintenance_nodes()
+    now = time.time()
+    states = _ha_node_states(status, now)
+    if states is None:
+        raise PveError("HA CRM status is missing, stale or malformed; nothing changed")
+    requests = _ha_requests(ms, queued)
+    for name, state in states.items():
+        if state == "online":
+            states[name] = "pending" if requests[name] else "online"
+    ms = dict(ms)
+    ms["node_status"] = states
+    lrms = status.get("lrm_status")
+    ms["_ha_lrm_timestamps"] = {
+        name: lrm.get("timestamp") for name, lrm in (lrms if isinstance(lrms, dict) else {}).items()
+        if isinstance(lrm, dict)}
+    ms["_maintenance_requests_supported"] = True
     return ms, sorted(here), managed
 
 
@@ -1082,22 +1218,79 @@ async def _no_unrestored_guests() -> None:
         raise PveError("guests shut down for an earlier maintenance are not restored; run disable first")
 
 
-async def _wait_local_ha_online(node: str) -> Optional[Dict[str, Any]]:
+async def _wait_local_ha_online(node: str, after: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """The fresh HA manager status, once it reads this node's own state as exactly ``online``;
     ``None`` when that is not verified within 40 s, polled every 2 s. A flag that is merely not
     ``maintenance``, or an unreadable HA status, does not count: the caller then keeps the guests
-    shut down and reports an error. The returned status is the verified read the caller reports."""
+    shut down and reports an error. After a disable, the local LRM must publish newer evidence
+    than dispatch and the previous observation; the integer timestamp may need another tick."""
     deadline = time.monotonic() + _HA_ONLINE_TIMEOUT_S
     while True:
         try:
             ms = (await _ha_state(node))[0]
-            if ms["node_status"].get(node) == "online":
+            stamp = ms.get("_ha_lrm_timestamps", {}).get(node)
+            if (ms["node_status"].get(node) == "online"
+                    and (after is None or (type(stamp) in (int, float) and stamp > after))):
                 return ms
         except PveError:
             pass  # unreadable for now: keep polling until the deadline
         if time.monotonic() >= deadline:
             return None
         await asyncio.sleep(_HA_ONLINE_POLL_S)
+
+
+async def _verify_ha_boot(node: str) -> bool:
+    """Verify legacy, unrecorded actions without mutating HA or blocking status RPCs.
+
+    Take the baseline after a clear queue probe, then observe a later publication from the
+    same CRM and a newer local LRM publication. An enable consumed before the probe cannot hide
+    in the live CRM's unpublished cycle. Freeze the LRM floor instead of chasing heartbeats."""
+    global _ha_boot_verified
+    deadline = time.monotonic() + _HA_ONLINE_TIMEOUT_S
+    # Baseline only after the queue probe, so an earlier unpublished CRM cycle cannot suffice.
+    probe = (await _ha_state(node))[0]
+    if probe["node_status"].get(node) != "online":
+        return False
+    baseline = (await _ha_state(node))[0]
+    if baseline["node_status"].get(node) != "online":
+        return False
+    master, stamp = baseline["master_node"], baseline["timestamp"]
+    floor: Optional[float] = None
+    # CRM failover resets the witness; a later local publication must follow that witness.
+    while time.monotonic() < deadline:
+        ms = (await _ha_state(node))[0]
+        if ms["node_status"].get(node) != "online":
+            return False
+        if ms["master_node"] != master:
+            master, stamp, floor = ms["master_node"], ms["timestamp"], None
+        elif floor is None and ms["timestamp"] > stamp:
+            floor = max(time.time(), ms["_ha_lrm_timestamps"].get(node, 0))
+        if (floor is not None and ms["node_status"].get(node) == "online"
+                and ms["_ha_lrm_timestamps"].get(node, 0) > floor):
+            final = (await _ha_state(node))[0]
+            if (final["master_node"] == master and final["timestamp"] >= ms["timestamp"]
+                    and final["node_status"].get(node) == "online"
+                    and final["_ha_lrm_timestamps"].get(node, 0) > floor):
+                _ha_boot_verified = True
+                return True
+        await asyncio.sleep(_HA_ONLINE_POLL_S)
+    return False
+
+
+def _start_ha_boot_verification(node: str) -> None:
+    """Start one bounded read-only verifier; failed attempts remain visible and may be retried."""
+    global _ha_boot_task
+    if _ha_boot_task is not None:
+        if not _ha_boot_task.done():
+            return
+    _ha_boot_task = asyncio.create_task(_verify_ha_boot(node))
+    _ha_boot_task.add_done_callback(_ha_boot_finished)
+
+
+def _ha_boot_finished(task: "asyncio.Task") -> None:
+    """Retrieve and log background verification failures instead of hiding task exceptions."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("HA startup verification failed: %s", task.exception())
 
 
 async def _no_longer_running_locally(node: str, vmid: int, kind: str) -> bool:
@@ -1112,7 +1305,8 @@ async def _no_longer_running_locally(node: str, vmid: int, kind: str) -> bool:
 
 
 async def _cluster_view(expect_node: Optional[str] = None, *,
-                        require_online_peers: bool = False) -> Tuple[str, bool, List[str]]:
+                        require_online_peers: bool = False,
+                        include_offline_peers: bool = False) -> Tuple[str, bool, List[str]]:
     """``(local node name, clustered, online peer names)`` from ONE ``/cluster/status`` read.
 
     By default offline peers are filtered out (drain migration only targets online peers). With
@@ -1157,19 +1351,21 @@ async def _cluster_view(expect_node: Optional[str] = None, *,
             peers.append(pname)
         elif require_online_peers:
             raise PveError(f"cluster status shows {pname} offline; nothing changed")
+        elif include_offline_peers:
+            peers.append(pname)
     return name, clustered, sorted(peers)
 
 
-async def _maintenance_topology() -> Tuple[str, bool]:
-    """``(this host's node name, clustered)`` for maintenance, fail-closed.
+async def _maintenance_topology() -> Tuple[str, bool, List[str]]:
+    """``(this host's node name, clustered, all member names)`` for maintenance, fail-closed.
 
     The local row's name must also be the one ``local_node_name()`` reports, so an
     ha-manager call can never be aimed at a different node than this host."""
-    name, clustered, _ = await _cluster_view()
+    name, clustered, peers = await _cluster_view(include_offline_peers=True)
     here = await local_node_name()
     if name != here:
         raise PveError(f"cluster status names {name}, but this host reads as {here}; nothing changed")
-    return name, clustered
+    return name, clustered, sorted([name] + peers)
 
 
 async def _maintenance_blockers(node: str, *, local_only: bool = False) -> List[Dict[str, Any]]:
@@ -1397,7 +1593,7 @@ async def _maintenance_preflight(action: str) -> Dict[str, Any]:
             return {"status": "ERROR", "message": "an existing maintenance drain must be resolved first"}
         _preflight_starting = True
         try:
-            node, clustered = await _maintenance_topology()
+            node, clustered, _ = await _maintenance_topology()
             _, _, peers = await _cluster_view(node)
             info = await cluster_info()
             nodes = sorted([node, *peers])
@@ -1406,6 +1602,8 @@ async def _maintenance_preflight(action: str) -> Dict[str, Any]:
             # Refuse when any member, this node included, is already in HA maintenance or unreadable.
             try:
                 _require_members_online((await _ha_state(node))[0], nodes)
+                if await asyncio.to_thread(_load_maintenance_intent, node):
+                    raise PveError("an earlier maintenance enable is unresolved; run disable first")
                 await _no_unrestored_guests()
             except PveError as e:
                 return {"status": "ERROR", "message": str(e)}
@@ -1734,10 +1932,22 @@ async def node_maintenance(action: str) -> Dict[str, Any]:
     else:
         _maintenance_mutating = True
         try:
-            result = await _node_maintenance(action)
+            try:
+                result = await _node_maintenance(action)
+            except (PveError, OSError, ValueError, asyncio.TimeoutError) as exc:
+                if action != "enable" and not action.startswith("enable-preflight:"):
+                    raise
+                # Post-dispatch failures already return _maybe_enabled; an escaping enable
+                # failure therefore precedes the HA send, even if its message says timeout.
+                logger.warning("Maintenance enable refused before HA dispatch: %s", exc)
+                result = {"status": "ERROR", "maintenance_maybe_enabled": False,
+                          "message": str(exc)}
         finally:
             _maintenance_mutating = False
     result["busy"] = _maintenance_mutating
+    result["maintenance_safety_v2"] = True
+    if (action == "enable" or action.startswith("enable-preflight:")) and result.get("status") != "SUCCESS":
+        result.setdefault("maintenance_maybe_enabled", False)
     return result
 
 
@@ -1751,7 +1961,7 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
     starts the guests shut down for it. Always answers with the current state:
     ``{status, node, maintenance, ha_guests, local_guests, draining}`` — empty
     ``ha_guests`` and ``local_guests`` means safe to reboot."""
-    global _drain_task, _drain_abort, _preflight_cancelled
+    global _drain_task, _drain_abort, _preflight_cancelled, _ha_boot_verified
     preflight_enable = False
     if action.startswith("preflight-"):
         return await _maintenance_preflight(action)
@@ -1778,7 +1988,7 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
         return {"status": "ERROR", "message": f"unknown maintenance action {action!r}"}
     # The topology comes first and is fail-closed: an unknown topology raises before any
     # ha-manager call, drain or shutdown, so nothing is changed on a guess.
-    node, clustered = await _maintenance_topology()
+    node, clustered, members = await _maintenance_topology()
     # A failed or aborted drain stays visible: a new enable is refused until disable clears it.
     failure = _drain_failure()
     # Once disable has asked for an abort, status and enable stay ERROR until a completed
@@ -1807,6 +2017,7 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
     # Set once an ha-manager enable has been sent. From then on the outcome is uncertain, so
     # any failure must say the host may already be in HA maintenance.
     enable_sent = False
+    disable_after: Optional[float] = None
     if action != "status" and clustered:
         # Read the current non-target peers before the HA state, so the check below uses this topology.
         peers: List[str] = []
@@ -1822,7 +2033,20 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
             # A direct enable moves no peer: every non-target peer must read online, and this node must
             # read online or maintenance (a legacy enable on a node already in maintenance is idempotent).
             _require_direct_enable_states(pre_ms, node, peers)
+        if action == "enable":
+            if not _ha_boot_verified:
+                _start_ha_boot_verification(node)
+                return {"status": "ERROR", "node": node,
+                        "message": "HA startup recovery is not verified; no enable was sent"}
+            if await asyncio.to_thread(_load_maintenance_intent, node):
+                return {"status": "ERROR", "node": node,
+                        "message": "an earlier maintenance enable is unresolved; run disable first"}
+            await asyncio.to_thread(_save_maintenance_intent, node, True)
         enable_sent = action == "enable"
+        if action == "disable":
+            previous = pre_ms.get("_ha_lrm_timestamps", {}).get(node)
+            dispatched = time.time()
+            disable_after = max(dispatched, previous if _ha_timestamp_fresh(previous, dispatched) else 0)
         try:
             rc, _, err = await _run(["ha-manager", "crm-command", "node-maintenance", action, node],
                                     check=False, timeout=30)
@@ -1857,7 +2081,7 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
                 # Guests stay down until HA confirms this node is online, so a disable that did not
                 # take effect restarts nothing. The drain failure and abort stay recorded until the
                 # restoration below is verified.
-                fresh = await _wait_local_ha_online(node)
+                fresh = await _wait_local_ha_online(node, disable_after)
                 if fresh is None:
                     return {"status": "ERROR", "node": node, "maintenance": None,
                             "message": "ha-manager disable was sent but HA does not report this node online "
@@ -1872,6 +2096,8 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
                 _drain_task = None
                 _drain_abort = False
                 failure = None
+                await asyncio.to_thread(_save_maintenance_intent, node, False)
+                _ha_boot_verified = True
         local = [] if action == "disable" else [
             f"{k}:{v}" for v, k in await _running_guests(node, set())
             if v not in managed or f"{'vm' if k == 'qemu' else 'ct'}:{v}" not in ha_here]
@@ -1879,10 +2105,21 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
         aborted = aborted or _drain_abort or _drain_was_aborted()
         draining = _drain_active()
         local_state = (ms.get("node_status") or {}).get(node) if clustered else None
+        if clustered and local_state == "pending" and _drain_task is not None and not draining \
+                and not failure and not aborted:
+            # The owned drain may have finished after the read above, so the enable completed and the
+            # node now reads maintenance. Reread once with the same verifier; a state that is still
+            # pending (or anything else) is not a success, and failed or aborted drains keep their error.
+            ms, ha_here, managed = await _ha_state(node)
+            local_state = (ms.get("node_status") or {}).get(node)
         if clustered:
             # Only an exact HA state is a verdict: online means not in maintenance, maintenance means in
             # maintenance. Any other state is unverified and is reported as None, never coerced to False.
             maint = {"online": False, "maintenance": True}.get(local_state)
+            if local_state == "pending" and draining:
+                # Our owned drain is waiting for enable. A crashed agent has no such task,
+                # so a surviving queued request instead stays unverified and blocks recovery.
+                maint = False
         else:
             maint = action == "enable" or bool(await asyncio.to_thread(_load_shutdown))
         # Durable records with HA verifiably reading this node online and no drain running: guests
@@ -1890,17 +2127,28 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
         # no task remains. Unverified or in-maintenance states keep the records legitimate.
         unrestored = (bool(await asyncio.to_thread(_load_shutdown)) and maint is False
                       and not _drain_active())
+        intent = (await asyncio.to_thread(_load_maintenance_intent, node)) if clustered else False
+        if clustered and maint is False and not draining:
+            if not intent and not _ha_boot_verified:
+                _start_ha_boot_verification(node)
+            if intent or not _ha_boot_verified:
+                maint = None
     except Exception as e:  # noqa: BLE001
         if enable_sent:
             return _maybe_enabled(node, f"ha-manager enable was sent but the follow-up failed: {e}")
         raise
     result = {"status": "SUCCESS", "node": node, "maintenance": maint, "ha_guests": ha_here,
-              "local_guests": local, "draining": draining, "restarted": restarted}
+              "local_guests": local, "draining": draining, "restarted": restarted,
+              "clustered": clustered, "cluster_members": members,
+              "maintenance_intent_pending": intent}
+    if clustered:
+        result["maintenance_requests_supported"] = ms.get("_maintenance_requests_supported")
     # A drain that died, a drain that was aborted (until disable finishes it), or a guest
     # that could not be brought back, is never a success.
     problems = list(start_failures)
     if maint is None:
-        problems.insert(0, f"this node's HA state is {local_state!r}; maintenance is unverified")
+        problems.insert(0, f"this node's HA state is {local_state!r}; CRM/LRM, enable ownership or "
+                        "startup recovery is unverified; run disable to verify recovery")
     if unrestored:
         problems.insert(0, "guests shut down for maintenance were not restored; run disable to restore them")
     if failure:
@@ -1909,6 +2157,8 @@ async def _node_maintenance(action: str) -> Dict[str, Any]:
         problems.insert(0, "maintenance drain was aborted; run disable to finish")
     if problems:
         result.update(status="ERROR", message="; ".join(problems))
+        if enable_sent:
+            result["maintenance_maybe_enabled"] = True
     return result
 
 
@@ -1944,27 +2194,10 @@ def maintenance_nodes(status: Any, now: Optional[float] = None) -> Optional[Set[
     None (state unknown) unless the status shows an active CRM with HA
     resources: a ``master_node``, a ``node_status`` map, a non-empty
     ``service_status`` and a recent ``timestamp``."""
-    # Only an active CRM's status means anything.
-    if not isinstance(status, dict):
+    states = _ha_node_states(status, now)
+    if states is None or not status["manager_status"]["service_status"] or "unknown" in states.values():
         return None
-    ms = status.get("manager_status")
-    if not isinstance(ms, dict) or not ms.get("master_node") \
-            or not isinstance(ms.get("node_status"), dict) \
-            or not isinstance(ms.get("service_status"), dict) or not ms["service_status"]:
-        return None
-    try:
-        age = (time.time() if now is None else now) - float(ms.get("timestamp"))
-    except (TypeError, ValueError):
-        return None
-    if age > _HA_STATUS_MAX_AGE_S:
-        return None
-    # Nodes the CRM or their own LRM report in maintenance.
-    found = {str(n) for n, st in ms["node_status"].items() if st == "maintenance"}
-    lrm_status = status.get("lrm_status")
-    if isinstance(lrm_status, dict):
-        found |= {str(n) for n, lrm in lrm_status.items()
-                  if isinstance(lrm, dict) and lrm.get("mode") == "maintenance"}
-    return found
+    return {name for name, state in states.items() if state == "maintenance"}
 
 
 async def ha_maintenance_nodes() -> Optional[Set[str]]:
@@ -1989,16 +2222,6 @@ async def cluster_node_names() -> Optional[List[str]]:
     return [str(r.get("node")) for r in rows if isinstance(r, dict) and r.get("node")]
 
 
-async def _os_update_drain_pending() -> bool:
-    """True while this host is in an OS-update maintenance cycle started by
-    :func:`node_maintenance`: a guest drain is running, or the shutdown
-    record exists (guests waiting to be started again; also when that file
-    is unreadable, so the full disable still gets the chance to start them)."""
-    if _drain_task and not _drain_task.done():
-        return True
-    return await asyncio.to_thread(_MAINT_STATE.exists)
-
-
 async def set_ha_node_maintenance(node: Any, enable: Any) -> Dict[str, Any]:
     """Run ``ha-manager crm-command node-maintenance enable|disable <node>`` for
     any node of this host's cluster (the hub's Hypervisors → Nodes
@@ -2007,10 +2230,9 @@ async def set_ha_node_maintenance(node: Any, enable: Any) -> Dict[str, Any]:
     must pass the name regex AND be a member of this cluster; ``enable`` must
     be a real bool.
 
-    Exiting maintenance on THIS host while an OS-update drain is pending goes
-    through :func:`node_maintenance` instead, so the drain is cancelled and the
-    guests it shut down are started again (a remote node's drain belongs to
-    that node's own agent; the OS-update flow always turns it off itself)."""
+    Enabling requires the target's own agent. Every own-node disable verifies recovery
+    through :func:`node_maintenance`, including a lost enable with no guest records.
+    A remote disable remains a requested-only legacy recovery action."""
     # Validate the request before anything goes near a process.
     if not isinstance(enable, bool):
         return {"status": "ERROR", "message": "enable must be true or false"}
@@ -2025,20 +2247,41 @@ async def set_ha_node_maintenance(node: Any, enable: Any) -> Dict[str, Any]:
                 "message": f"node {node} is not a member of this Proxmox cluster"}
     # This host leaving an OS-update cycle: full disable (cancel drain, restart
     # guests). Checked before the HA test so guests restart even if HA is down.
-    if not enable and await _os_update_drain_pending() and node == await local_node_name():
+    here = await local_node_name()
+    if enable and node != here:
+        return {"status": "ERROR", "node": node,
+                "message": "maintenance enable requires this node's connected owning agent"}
+    if not enable and node == here:
         res = await node_maintenance("disable")
         if res.get("status") == "SUCCESS":
             res["message"] = (f"{node}: maintenance mode disable requested; OS-update drain "
                               f"cancelled, {len(res.get('restarted') or [])} guest(s) restarted")
         return res
-    # HA must be active, or ha-manager would queue a command nobody acts on (until
-    # someone adds an HA resource, much later).
-    if await ha_maintenance_nodes() is None:
-        return {"status": "ERROR", "node": node,
-                "message": "HA is not active on this cluster (no HA resources configured, "
-                           "or the HA manager status can't be read)"}
     # argv list, no shell: the node name is passed as one literal argument.
     try:
+        # HA must be active, or ha-manager would queue a command nobody acts on (until someone adds
+        # an HA resource, much later). The strict read refuses malformed or unknown HA data too.
+        ms = (await _ha_state(node))[0]
+        if not ms["service_status"]:
+            raise PveError("HA is not active on this cluster (no HA resources configured, "
+                           "or the HA manager status can't be read)")
+        # An enable would put this node into maintenance, so every other member must read online
+        # first; a disable moves no peer and needs no peer read, so a dead peer cannot block recovery.
+        if enable:
+            _require_direct_enable_states(ms, node, [member for member in members if member != node])
+            if not _ha_boot_verified and ms["node_status"].get(node) != "maintenance":
+                _start_ha_boot_verification(node)
+                raise PveError("HA startup recovery is not verified; no enable was sent")
+            saved = await asyncio.to_thread(_load_maintenance_intent, node)
+            maintained = ms["node_status"].get(node) == "maintenance"
+            if maintained and not saved:
+                # Maintenance this agent never recorded may be external; adopting it would skip owned recovery.
+                return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": False,
+                        "message": f"{node} is already maintained without tracked ownership; "
+                                   "run verified disable first"}
+            if saved and not maintained:
+                raise PveError("an earlier maintenance enable is unresolved; run disable first")
+            await asyncio.to_thread(_save_maintenance_intent, node, True)
         rc, out, err = await _run(ha_maintenance_argv(node, enable), check=False, timeout=30)
     except (PveError, OSError) as e:
         return {"status": "ERROR", "node": node, "message": f"ha-manager failed: {e}"}

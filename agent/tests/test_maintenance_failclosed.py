@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+import ha_proof_fixtures as hf
+
 os.environ.setdefault("LM_DEP_GUARD_DISABLE", "1")
 SRC = Path(__file__).resolve().parent.parent / "src"
 _pkg = types.ModuleType("pxmx_agent_src_mf")
@@ -35,10 +37,9 @@ CLUSTER_ROWS = [{"type": "cluster", "name": "lab"},
                 {"type": "node", "name": "pve2", "local": 0, "online": 1}]
 
 
-def _ha(services):
-    """A manager_status response with the given service_status (a valid cluster reply)."""
-    return (0, {"manager_status": {"node_status": {"pve1": "online", "pve2": "online"},
-                                   "service_status": services}})
+def _ha(services, nodes=None, **kw):
+    """A valid, freshly stamped cluster reply (a callable pvesh answer) with the given service_status."""
+    return hf.HAFrames(nodes or {"pve1": "online", "pve2": "online"}, services, **kw).manager
 
 
 VALID_HA = _ha({"vm:100": {"node": "pve1", "state": "started"},
@@ -52,14 +53,20 @@ class _Seq(list):
 def _recorder(outputs, calls):
     """Fake ``_run``. A pvesh path answers from ``outputs`` as ``(rc, body)``; a path that
     isn't listed is unreadable (rc 1). Every other command succeeds. Records every argv."""
+    hf.reset()
+
     async def _run(argv, **_kw):
         calls.append(argv)
         if argv[0] != "pvesh":
-            return 0, b"", b""
+            if argv[0] != hf.QUEUE_KEY:
+                return 0, b"", b""
+            # The native queue follows the last valid manager sample, when the test did not supply one.
+            rc, body = hf.answer(outputs.get(hf.QUEUE_KEY, hf.queue_answer))
+            return rc, body.encode(), b"boom"
         value = outputs.get(argv[2], (1, ""))
         if isinstance(value, _Seq):
             value = value.pop(0) if len(value) > 1 else value[0]
-        rc, body = value
+        rc, body = hf.answer(value)
         text = body if isinstance(body, str) else json.dumps(body)
         return rc, text.encode(), b"boom"
     return _run
@@ -76,6 +83,10 @@ def _isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "m.json")
     monkeypatch.setattr(pve_cmds, "_drain_task", None)
     monkeypatch.setattr(pve_cmds, "_drain_abort", False)
+    monkeypatch.setattr(pve_cmds, "_ha_boot_verified", True)  # the verifier is tested in test_maintenance_ha_proof
+    monkeypatch.setattr(pve_cmds, "_ha_boot_task", None)
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_TIMEOUT_S", 1)  # fail fast, never a real 40 s wait
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0.01)
 
 
 def _maintenance(monkeypatch, action, outputs, drain=None):
@@ -310,9 +321,9 @@ def test_clustered_enable_calls_ha_manager_and_then_starts_the_drain(monkeypatch
         started.append(1)
     outputs = {"/cluster/status": (0, CLUSTER_ROWS),
                # The re-read after the enable shows pve1 in maintenance: the result reports it.
-               "/cluster/ha/status/manager_status": _Seq([VALID_HA, (0, {"manager_status": {
-                   "node_status": {"pve1": "maintenance", "pve2": "online"},
-                   "service_status": {"vm:100": {"node": "pve1", "state": "started"}}}})]),
+               "/cluster/ha/status/manager_status": _Seq([VALID_HA, _ha(
+                   {"vm:100": {"node": "pve1", "state": "started"}},
+                   nodes={"pve1": "maintenance", "pve2": "online"})]),
                "/nodes/pve1/qemu": (0, []), "/nodes/pve1/lxc": (0, [])}
     r, calls, _ = _maintenance(monkeypatch, "enable", outputs, drain=_drain)
     assert r["status"] == "SUCCESS" and r["maintenance"] is True, r
@@ -503,7 +514,7 @@ def test_failures_before_dispatch_are_not_marked(monkeypatch):
                "/nodes/pve1/qemu": (0, []), "/nodes/pve1/lxc": (0, [])}
     calls = _ha_manager_run(monkeypatch, outputs, lambda argv: _ok(0))
     r = _call("enable")
-    assert r["status"] == "ERROR" and "maintenance_maybe_enabled" not in r, r
+    assert r["status"] == "ERROR" and r["maintenance_maybe_enabled"] is False, r
     assert not [c for c in calls if c[0] == "ha-manager"], calls
 
 
@@ -535,7 +546,7 @@ UNKNOWN = {"pve1": "unknown", "pve2": "online"}
 
 async def _pair_topology():
     """A two-node cluster with this node (pve1) as the local node."""
-    return "pve1", True
+    return "pve1", True, ["pve1", "pve2"]
 
 
 async def _pair_view(_node):
@@ -558,15 +569,17 @@ def _ha_sequence(states, calls=None, reads=None):
     instead; the last entry repeats. When ``reads`` is a list, each read appends
     ``(pve1 state or exception name, qm starts run so far)``."""
     seq = list(states)
+    count = [0]
 
     async def _read(_node):
         item = seq.pop(0) if len(seq) > 1 else seq[0]
+        count[0] += 1
         if reads is not None:
             started = sum(1 for c in (calls or []) if c[:2] == ["qm", "start"])
             reads.append((type(item).__name__ if isinstance(item, Exception) else item.get("pve1"), started))
         if isinstance(item, Exception):
             raise item
-        return {"node_status": dict(item), "service_status": {}}, [], set()
+        return hf.fake_ms(item, {}, count[0] - 1), [], set()
     return _read
 
 
@@ -652,8 +665,10 @@ def test_preflight_enable_refuses_when_a_member_left_online_before_ha_changes(mo
         done.set_result(None)
         monkeypatch.setattr(pve_cmds, "_preflight_task", done)
         return await pve_cmds.node_maintenance(f"enable-preflight:{rid}")
-    with pytest.raises(pve_cmds.PveError, match="not online"):
-        asyncio.run(scenario())
+    r = asyncio.run(scenario())
+    # The wrapper turns a pre-dispatch refusal into a typed ERROR: HA was never asked.
+    assert r["status"] == "ERROR" and "not online" in r["message"], r
+    assert r["maintenance_maybe_enabled"] is False, r
     assert not [c for c in calls if c[:2] == ["ha-manager", "crm-command"]], calls
 
 
@@ -733,8 +748,10 @@ def test_direct_enable_refuses_when_a_non_target_peer_is_not_online(monkeypatch,
     monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
     monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([peer_state]))
     monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
-    with pytest.raises(pve_cmds.PveError, match="not online"):
-        asyncio.run(pve_cmds.node_maintenance("enable"))
+    r = asyncio.run(pve_cmds.node_maintenance("enable"))
+    # The wrapper turns a pre-dispatch refusal into a typed ERROR: HA was never asked.
+    assert r["status"] == "ERROR" and "not online" in r["message"], r
+    assert r["maintenance_maybe_enabled"] is False, r
     assert _side_effects(calls) == [], calls
 
 
@@ -752,8 +769,9 @@ def test_direct_enable_refuses_a_topology_offline_peer_whatever_ha_says(monkeypa
     monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
     monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([states]))
     monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
-    with pytest.raises(pve_cmds.PveError, match="offline"):
-        asyncio.run(pve_cmds.node_maintenance("enable"))
+    r = asyncio.run(pve_cmds.node_maintenance("enable"))
+    assert r["status"] == "ERROR" and "offline" in r["message"], r
+    assert r["maintenance_maybe_enabled"] is False, r
     assert _side_effects(calls) == [], calls
 
 
@@ -883,12 +901,14 @@ def _ha_reads(states, services):
     """Fake ``_ha_state``: each read takes the next ``node_status`` map from ``states`` (an exception
     entry is raised instead; the last entry repeats), with the same HA ``service_status`` every time."""
     seq = list(states)
+    count = [0]
 
     async def _read(_node):
         item = seq.pop(0) if len(seq) > 1 else seq[0]
+        count[0] += 1
         if isinstance(item, Exception):
             raise item
-        return {"node_status": dict(item), "service_status": dict(services)}, [], set()
+        return hf.fake_ms(item, services, count[0] - 1), [], set()
     return _read
 
 
@@ -986,8 +1006,10 @@ def test_direct_enable_refuses_an_unexpected_local_state_before_any_change(monke
     monkeypatch.setattr(pve_cmds, "_maintenance_topology", _pair_topology)
     monkeypatch.setattr(pve_cmds, "_ha_state", _ha_sequence([{"pve1": local, "pve2": "online"}]))
     monkeypatch.setattr(pve_cmds, "running_guests_strict", _no_guests)
-    with pytest.raises(pve_cmds.PveError, match="local HA node state"):
-        asyncio.run(pve_cmds.node_maintenance("enable"))
+    r = asyncio.run(pve_cmds.node_maintenance("enable"))
+    # The wrapper turns a pre-dispatch refusal into a typed ERROR: HA was never asked.
+    assert r["status"] == "ERROR" and "local HA node state" in r["message"], r
+    assert r["maintenance_maybe_enabled"] is False, r
     assert _side_effects(calls) == [], calls
 
 

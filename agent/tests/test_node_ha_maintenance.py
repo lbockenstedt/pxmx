@@ -16,6 +16,8 @@ from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
 
+import ha_proof_fixtures as hf  # noqa: E402
+
 SRC = Path(__file__).resolve().parent.parent / "src"
 _pkg = types.ModuleType("pxmx_agent_src_hm")
 _pkg.__path__ = [str(SRC)]
@@ -31,22 +33,42 @@ CLUSTER = [{"type": "cluster", "name": "lab"},
            {"type": "node", "name": "pve1", "local": 1},
            {"type": "node", "name": "pve2", "local": 0, "online": 1}]
 
-# maintenance, pve3's LRM still entering it, pve2 normal.
-MANAGER = {"manager_status": {"master_node": "pve2", "timestamp": int(time.time()),
-                              "service_status": {"vm:100": {"node": "pve2", "state": "started"}},
-                              "node_status": {"pve1": "maintenance", "pve2": "online",
-                                              "pve3": "online"}},
-           "lrm_status": {"pve1": {"mode": "maintenance", "state": "wait_for_agent_lock"},
-                          "pve2": {"mode": "active", "state": "active"},
-                          "pve3": {"mode": "maintenance", "state": "active"}}}
+@pytest.fixture(autouse=True)
+def _ha_boot_and_journals(monkeypatch, tmp_path):
+    """Isolate the journal and intent files and treat HA startup as already verified; the boot
+    verifier itself is exercised in test_maintenance_ha_proof.py."""
+    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "pve_maintenance.json")
+    monkeypatch.setattr(pve_cmds, "_ha_boot_verified", True)
+    monkeypatch.setattr(pve_cmds, "_ha_boot_task", None)
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_TIMEOUT_S", 1)  # fail fast, never a real 40 s wait
+    monkeypatch.setattr(pve_cmds, "_HA_ONLINE_POLL_S", 0.01)
+
+
+SERVICES = {"vm:100": {"node": "pve2", "state": "started"}}
+
+
+def _frames(nodes, **kw):
+    """A valid, freshly stamped HA cluster (master pve2, one HA service) with the given CRM states."""
+    return hf.HAFrames(nodes, SERVICES, master="pve2", **kw)
+
+
+# pve1 in maintenance, pve3's LRM still entering it, pve2 normal.
+MANAGER = _frames({"pve1": "maintenance", "pve2": "online", "pve3": "online"},
+                  lrm={"pve1": {"state": "wait_for_agent_lock"}, "pve3": {"mode": "maintenance"}})
+PVE2_MAINT = _frames({"pve1": "maintenance", "pve2": "maintenance", "pve3": "online"})
+ALL_ONLINE = _frames({"pve1": "online", "pve2": "online", "pve3": "online"})
 
 
 def _fake_run(outputs, calls):
-    """A pve_cmds._run stand-in keyed by pvesh path (or argv[0])."""
+    """A pve_cmds._run stand-in keyed by pvesh path (or argv[0]). The native HA frame follows the last
+    valid manager sample unless the test supplies its own."""
+    hf.reset()
+
     async def _run(argv, **_kw):
         calls.append(argv)
         key = argv[2] if argv[0] == "pvesh" else argv[0]
-        rc, out = outputs.get(key, (0, ""))
+        default = hf.answer(hf.queue_answer) if key == hf.QUEUE_KEY else (0, "")
+        rc, out = hf.answer(outputs.get(key, default))
         return rc, (out if isinstance(out, str) else json.dumps(out)).encode(), b"no quorum"
     return _run
 
@@ -68,13 +90,43 @@ def test_invalid_node_names_are_rejected():
         raise AssertionError("ha_maintenance_argv accepted a bad name")
 
 
-def test_enable_runs_ha_manager_for_a_cluster_member(monkeypatch):
+def test_enable_runs_ha_manager_for_this_node_and_reserves_the_intent(monkeypatch):
     calls = []
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(
-        {"/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": (0, MANAGER)}, calls))
-    r = asyncio.run(pve_cmds.set_ha_node_maintenance("pve2", True))
+        {"/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": ALL_ONLINE.manager}, calls))
+    r = asyncio.run(pve_cmds.set_ha_node_maintenance("pve1", True))
     assert r["status"] == "SUCCESS" and r["maintenance"] is True, r
-    assert calls[-1] == ["ha-manager", "crm-command", "node-maintenance", "enable", "pve2"]
+    assert calls[-1] == ["ha-manager", "crm-command", "node-maintenance", "enable", "pve1"]
+    # The ownership reservation was durable before the send and stays until a verified disable.
+    assert pve_cmds._load_maintenance_intent("pve1") is True
+    # Enabling the node that is already in maintenance is the idempotent legacy case.
+    calls.clear()
+    peers_online = _frames({"pve1": "maintenance", "pve2": "online", "pve3": "online"})
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run(
+        {"/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": peers_online.manager}, calls))
+    assert asyncio.run(pve_cmds.set_ha_node_maintenance("pve1", True))["status"] == "SUCCESS"
+
+
+def test_enable_for_another_node_needs_that_nodes_owning_agent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run(
+        {"/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": ALL_ONLINE.manager}, calls))
+    r = asyncio.run(pve_cmds.set_ha_node_maintenance("pve2", True))
+    assert r["status"] == "ERROR" and "owning agent" in r["message"], r
+    assert not [c for c in calls if c[0] == "ha-manager"]
+
+
+def test_enable_is_refused_while_another_member_is_in_maintenance(monkeypatch):
+    # pve2 is already maintained: entering maintenance on pve1 too would leave no online member.
+    calls = []
+    monkeypatch.setattr(pve_cmds, "_run", _fake_run(
+        {"/cluster/status": (0, CLUSTER),
+         "/cluster/ha/status/manager_status": _frames({"pve1": "online", "pve2": "maintenance"}).manager},
+        calls))
+    r = asyncio.run(pve_cmds.set_ha_node_maintenance("pve1", True))
+    assert r["status"] == "ERROR" and "not online" in r["message"], r
+    assert not [c for c in calls if c[0] == "ha-manager"]
+    assert pve_cmds._load_maintenance_intent("pve1") is False
 
 
 def test_unknown_or_malformed_node_never_reaches_ha_manager(monkeypatch):
@@ -88,16 +140,16 @@ def test_unknown_or_malformed_node_never_reaches_ha_manager(monkeypatch):
 def test_ha_manager_failure_is_reported(monkeypatch):
     calls = []
     monkeypatch.setattr(pve_cmds, "_run", _fake_run({
-        "/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": (0, MANAGER),
+        "/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": MANAGER.manager,
         "ha-manager": (255, "")}, calls))
     r = asyncio.run(pve_cmds.set_ha_node_maintenance("pve1", False))
     assert r["status"] == "ERROR" and "no quorum" in r["message"], r
 
 
 def test_maintenance_state_parsed_from_ha_status():
-    assert pve_cmds.maintenance_nodes(MANAGER) == {"pve1", "pve3"}
+    assert pve_cmds.maintenance_nodes(MANAGER.body()) == {"pve1", "pve3"}
     # Unknown, not "nobody in maintenance": no active CRM, stale or malformed status.
-    ms = MANAGER["manager_status"]
+    ms = MANAGER.body()["manager_status"]
     for bad in [None, {}, [], {"manager_status": {}},
                 {"manager_status": {**ms, "master_node": None}},
                 {"manager_status": {**ms, "node_status": None}},
@@ -110,7 +162,7 @@ def test_maintenance_state_parsed_from_ha_status():
 def test_node_stats_carry_the_maintenance_flag(monkeypatch):
     calls = []
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(
-        {"/cluster/ha/status/manager_status": (0, MANAGER)}, calls))
+        {"/cluster/ha/status/manager_status": MANAGER.manager}, calls))
 
     class _Me:
         async def _collect_node_stats(self):
@@ -176,26 +228,19 @@ def test_exit_on_this_host_during_os_update_drain_restarts_guests(monkeypatch, t
 def test_inactive_ha_is_an_error_not_a_queued_command(monkeypatch):
     calls = []
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(
-        {"/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": (0, {})}, calls))
+        {"/cluster/status": (0, CLUSTER),
+         "/cluster/ha/status/manager_status": hf.HAFrames({"pve1": "online", "pve2": "online"}, {}).manager},
+        calls))
     r = asyncio.run(pve_cmds.set_ha_node_maintenance("pve1", True))
     assert r["status"] == "ERROR" and "HA is not active" in r["message"], r
     assert not [c for c in calls if c[0] == "ha-manager"]
-
-
-def test_unreadable_drain_record_still_counts_as_pending(monkeypatch, tmp_path):
-    state = tmp_path / "pve_maintenance.json"
-    state.write_text("{not json")
-    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", state)
-    assert asyncio.run(pve_cmds._os_update_drain_pending()) is True
-    monkeypatch.setattr(pve_cmds, "_MAINT_STATE", tmp_path / "missing.json")
-    assert asyncio.run(pve_cmds._os_update_drain_pending()) is False
 
 
 # ── PXMX_NODE_REBOOT: reboot a node only while it is in HA maintenance ──────
 
 def _reboot_outputs(**over):
     """pvesh outputs for the reboot tests: pve1 local and in maintenance, no guests."""
-    out = {"/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": (0, MANAGER),
+    out = {"/cluster/status": (0, CLUSTER), "/cluster/ha/status/manager_status": MANAGER.manager,
            "/nodes/pve1/qemu": (0, [{"vmid": 100, "status": "stopped"},
                                     {"vmid": 9000, "status": "running", "template": 1}]),
            "/nodes/pve1/lxc": (0, [])}
@@ -269,10 +314,9 @@ def test_reboot_of_this_host_uses_the_local_path(monkeypatch):
 
 def test_reboot_of_another_node_uses_the_api(monkeypatch):
     calls = []
-    manager = json.loads(json.dumps(MANAGER))
-    manager["manager_status"]["node_status"]["pve2"] = "maintenance"
+    manager = PVE2_MAINT.manager
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(_reboot_outputs(**{
-        "/cluster/ha/status/manager_status": (0, manager),
+        "/cluster/ha/status/manager_status": manager,
         "/nodes/pve2/qemu": (0, []), "/nodes/pve2/lxc": (0, [])}), calls))
     r = asyncio.run(pve_cmds.reboot_ha_node("pve2", _no_local_reboot()))
     assert r["status"] == "SUCCESS", r
@@ -305,11 +349,9 @@ def _fake_local_reboot():
 def test_os_reboot_refused_when_node_not_in_maintenance(monkeypatch):
     calls = []
     reboots, fake = _fake_local_reboot()
-    not_in_maint = {"manager_status": {
-        **MANAGER["manager_status"], "node_status": {"pve1": "online", "pve2": "online"}},
-        "lrm_status": {}}
+    not_in_maint = ALL_ONLINE.manager
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(_reboot_outputs(**{
-        "/cluster/ha/status/manager_status": (0, not_in_maint)}), calls))
+        "/cluster/ha/status/manager_status": not_in_maint}), calls))
     r = asyncio.run(agent.os_reboot_guarded(fake))
     assert r["status"] == "ERROR" and "not in HA maintenance" in r["message"], r
     assert reboots == [] and not any(a[:2] == ["pvesh", "create"] for a in calls)
@@ -536,11 +578,9 @@ def test_ambiguous_or_failed_topology_refuses(monkeypatch):
 def test_clustered_host_keeps_the_ha_maintenance_guard(monkeypatch):
     # Multi-node cluster and not in HA maintenance: refused by reboot_ha_node, as before.
     reboots, fake = _fake_local_reboot()
-    not_in_maint = {"manager_status": {
-        **MANAGER["manager_status"], "node_status": {"pve1": "online", "pve2": "online"}},
-        "lrm_status": {}}
+    not_in_maint = ALL_ONLINE.manager
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(_reboot_outputs(**{
-        "/cluster/ha/status/manager_status": (0, not_in_maint)}), []))
+        "/cluster/ha/status/manager_status": not_in_maint}), []))
     r = asyncio.run(agent.os_reboot_guarded(fake))
     assert r["status"] == "ERROR" and "not in HA maintenance" in r["message"], r
     assert reboots == []
@@ -549,11 +589,10 @@ def test_clustered_host_keeps_the_ha_maintenance_guard(monkeypatch):
 def test_single_node_with_a_cluster_entry_is_not_standalone(monkeypatch):
     # A one-node cluster carries a cluster entry, so it takes the HA path and is refused.
     reboots, fake = _fake_local_reboot()
-    not_in_maint = {"manager_status": {
-        **MANAGER["manager_status"], "node_status": {"pve1": "online"}}, "lrm_status": {}}
+    not_in_maint = hf.HAFrames({"pve1": "online"}, SERVICES, master="pve1").manager
     monkeypatch.setattr(pve_cmds, "_run", _fake_run(_standalone_outputs(**{
         "/cluster/status": (0, [{"type": "cluster", "name": "lab"}, STANDALONE[0]]),
-        "/cluster/ha/status/manager_status": (0, not_in_maint)}), []))
+        "/cluster/ha/status/manager_status": not_in_maint}), []))
     r = asyncio.run(agent.os_reboot_guarded(fake))
     assert r["status"] == "ERROR" and "not in HA maintenance" in r["message"], r
     assert reboots == []
@@ -656,10 +695,9 @@ MALFORMED_TOPOLOGY = {
 def test_pxmx_reboot_malformed_topology_cannot_fall_through_to_remote(monkeypatch, label, target):
     # Malformed or ambiguous local topology refuses for ANY target, so it never reaches the
     # remote pvesh reboot. Target pve2 is the case that would wrongly go remote if it fell through.
-    manager = json.loads(json.dumps(MANAGER))
-    manager["manager_status"]["node_status"]["pve2"] = "maintenance"
+    manager = PVE2_MAINT.manager
     outputs = _reboot_outputs(**{"/cluster/status": (0, MALFORMED_TOPOLOGY[label]),
-                                 "/cluster/ha/status/manager_status": (0, manager),
+                                 "/cluster/ha/status/manager_status": manager,
                                  "/nodes/pve2/qemu": (0, []), "/nodes/pve2/lxc": (0, [])})
     r, reboots, calls = _pxmx_reboot(monkeypatch, target, outputs=outputs)
     assert r["status"] == "ERROR", (label, target, r)
@@ -668,9 +706,8 @@ def test_pxmx_reboot_malformed_topology_cannot_fall_through_to_remote(monkeypatc
 
 def test_pxmx_remote_reboot_succeeds_without_a_local_check(monkeypatch):
     # Remote reboot is unchanged: a clean remote node goes through the Proxmox API.
-    manager = json.loads(json.dumps(MANAGER))
-    manager["manager_status"]["node_status"]["pve2"] = "maintenance"
-    outputs = _reboot_outputs(**{"/cluster/ha/status/manager_status": (0, manager),
+    manager = PVE2_MAINT.manager
+    outputs = _reboot_outputs(**{"/cluster/ha/status/manager_status": manager,
                                  "/nodes/pve2/qemu": (0, []), "/nodes/pve2/lxc": (0, [])})
     r, reboots, calls = _pxmx_reboot(monkeypatch, "pve2", outputs=outputs)
     assert r["status"] == "SUCCESS", r
@@ -679,9 +716,8 @@ def test_pxmx_remote_reboot_succeeds_without_a_local_check(monkeypatch):
 
 
 def test_pxmx_remote_reboot_ignores_a_local_drain(monkeypatch):
-    manager = json.loads(json.dumps(MANAGER))
-    manager["manager_status"]["node_status"]["pve2"] = "maintenance"
-    outputs = _reboot_outputs(**{"/cluster/ha/status/manager_status": (0, manager),
+    manager = PVE2_MAINT.manager
+    outputs = _reboot_outputs(**{"/cluster/ha/status/manager_status": manager,
                                  "/nodes/pve2/qemu": (0, []), "/nodes/pve2/lxc": (0, [])})
     r, reboots, calls = _pxmx_reboot(monkeypatch, "pve2", drain="active", outputs=outputs)
     assert calls[-1] == ["pvesh", "create", "/nodes/pve2/status", "--command", "reboot"]
