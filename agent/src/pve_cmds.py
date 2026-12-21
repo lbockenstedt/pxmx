@@ -997,6 +997,18 @@ async def _ha_state(node: str) -> Tuple[Dict[str, Any], List[str], Set[int]]:
     ms = status.get("manager_status") if isinstance(status, dict) else None
     if not isinstance(ms, dict):
         raise PveError("HA manager status is unreadable; nothing changed")
+    # node_status must be a map that includes this node: the maintenance path acts on this node's
+    # entry, so a missing one must refuse before any ha-manager change. Peer states are not
+    # checked here; only the shape of the map is validated.
+    node_status = ms.get("node_status")
+    if not isinstance(node_status, dict):
+        raise PveError("HA node status is missing or malformed; nothing changed")
+    for name, st in node_status.items():
+        if not valid_node_name(name) or not isinstance(st, str) or not st.strip():
+            raise PveError(f"HA node status entry {name!r} is malformed; nothing changed")
+    local_state = node_status.get(node)
+    if not isinstance(local_state, str) or not local_state.strip():
+        raise PveError(f"HA node status has no state for this node {node!r}; nothing changed")
     services = ms.get("service_status")
     if not isinstance(services, dict):
         raise PveError("HA service status is missing or malformed; nothing changed")
