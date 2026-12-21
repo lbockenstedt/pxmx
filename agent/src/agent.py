@@ -482,6 +482,120 @@ def _ws_keepalive_env(name: str, default: float) -> float:
 version = get_version()
 
 
+async def os_reboot_guarded(reboot_local=None) -> Dict[str, Any]:
+    """Reboot this Proxmox host only through a safety guard.
+
+    A multi-node cluster goes through ``pve_cmds.reboot_ha_node``, which re-checks
+    live that this host is a member, is in HA maintenance and has no running
+    guests, and fails closed. A conclusively standalone host (one local node
+    entry, no cluster) is allowed only with no drain running, failed or aborted
+    and no guest running. Any other or unreadable topology is refused.
+    ``reboot_local`` is the callback, called only once the guard allows it.
+    Production leaves it None, which runs ``os_update.reboot_node``; tests inject
+    a harmless fake so no real reboot can ever run."""
+    if reboot_local is None:
+        from . import os_update
+
+        async def reboot_local():
+            """Schedule the real reboot off the event loop (only reached once the guard allows)."""
+            return await asyncio.to_thread(os_update.reboot_node)
+
+    # Resolve this node's name, then decide from the cluster topology.
+    node = await pve_cmds.local_node_name()
+    rows = await pve_cmds._pvesh_json("/cluster/status")
+    if not isinstance(rows, list):
+        return {"status": "ERROR", "node": node,
+                "message": "refusing to reboot: could not read this host's cluster topology"}
+    nodes = [r for r in rows if isinstance(r, dict) and r.get("type") == "node"]
+    if len(nodes) > 1 or any(isinstance(r, dict) and r.get("type") == "cluster" for r in rows):
+        # A cluster: the HA-maintenance guard decides, unchanged.
+        return await pve_cmds.reboot_ha_node(node, reboot_local)
+    if not _is_standalone_self(rows, node):
+        return {"status": "ERROR", "node": node,
+                "message": "refusing to reboot: this host's cluster topology is ambiguous"}
+    return await _reboot_standalone(node, reboot_local)
+
+
+def _is_standalone_self(rows: list, node: str) -> bool:
+    """True only when the cluster status is exactly one node entry, flagged local,
+    with this host's name and no cluster entry: a conclusively standalone host."""
+    if len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    entry = rows[0]
+    name = str(entry.get("name") or "")
+    return (entry.get("type") == "node" and entry.get("local") in (1, True)
+            and bool(name) and name == node)
+
+
+async def _reboot_standalone(node: str, reboot_local) -> Dict[str, Any]:
+    """Reboot a standalone PXMX host only when no maintenance drain is running,
+    failed or was aborted, and no guest is running on it. Standalone hosts have
+    no HA stack, so the drain's shutdown of guests is the only safety check."""
+    # Any drain state other than a clean finish refuses: a running drain may still be moving guests.
+    if (pve_cmds._drain_active() or pve_cmds._drain_failure() or pve_cmds._drain_abort
+            or pve_cmds._drain_was_aborted()):
+        return {"status": "ERROR", "node": node,
+                "message": "refusing to reboot: a maintenance drain is running, failed or was aborted"}
+    guests = await pve_cmds.running_guests_strict(node)
+    if guests is None:
+        return {"status": "ERROR", "node": node,
+                "message": f"refusing to reboot: could not list the guests on {node}"}
+    if guests:
+        return {"status": "ERROR", "node": node, "running_guests": guests,
+                "message": f"refusing to reboot: {len(guests)} guest(s) still running on {node}"}
+    res = await reboot_local()
+    res = res if isinstance(res, dict) else {"status": "ERROR", "message": "no result"}
+    res["node"] = node
+    return res
+
+
+def _looks_like_boot_id(value: str) -> bool:
+    """True only for a canonical hyphenated UUID, the form the Linux kernel reports in
+    /proc/sys/kernel/random/boot_id. Parsing with uuid.UUID rejects all-dashes and short hex;
+    comparing the canonical form rejects braces, the urn: prefix and unhyphenated hex.
+    Case is ignored, since the kernel's text is lowercase but a UUID is case-insensitive."""
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return str(parsed) == value.lower()
+
+
+async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, cluster_info) -> Dict[str, Any]:
+    """Build the OS_UPDATE_CHECK reply: the update list, cluster info, the maintenance feature,
+    and this kernel's boot ID so the hub can confirm that a reboot really happened.
+
+    An unreadable ID (``OSError``) or an empty or malformed one is reported as ``""`` with a
+    warning, so a new hub refuses to verify a reboot rather than mistaking the failure for an
+    old agent. The ``reboot-boot-id`` feature is advertised either way. Any other exception is
+    a bug and propagates to the dispatcher's error handler. The three callables are injected
+    so tests can pass harmless fakes."""
+    # The update check and the boot-ID read are blocking file/command work: run them off the loop.
+    result = await asyncio.to_thread(check_updates, refresh)
+    cluster = await cluster_info()
+    if cluster:
+        result["pve_cluster"] = cluster
+    # Keep the existing features in order, drop repeats, and add ours once.
+    # Standalone hosts too: maintenance shuts guests down before a reboot.
+    result["features"] = list(dict.fromkeys(
+        list(result.get("features") or []) + ["maintenance", "reboot-boot-id",
+                                               "maintenance-preflight-v1"]))
+    boot = ""
+    try:
+        raw = await asyncio.to_thread(read_boot_id)
+    except OSError as e:
+        logger.warning("kernel boot id unreadable (%s); reporting it empty", e)
+    else:
+        boot = raw.strip() if isinstance(raw, str) else ""
+        if _looks_like_boot_id(boot):
+            boot = boot.lower()  # the kernel's canonical lowercase form, so hub comparisons match
+        else:
+            logger.warning("kernel boot id is empty or malformed (%r); reporting it empty", raw)
+            boot = ""
+    result["boot_id"] = boot
+    return result
+
+
 class ProxmoxAgent:
     """The pxmx host agent — runs on a Proxmox node and owns all VM-mutating work.
 
@@ -2803,14 +2917,11 @@ class ProxmoxAgent:
                                           "message": f"refusing to {verb}: {busy}"}
                             # Check: list updates and add cluster info.
                             elif cmd_type == "OS_UPDATE_CHECK":
-                                result = await asyncio.to_thread(
-                                    os_update.check_updates,
-                                    bool((data or {}).get("refresh", True)))
-                                cluster = await pve_cmds.cluster_info()
-                                if cluster:
-                                    result["pve_cluster"] = cluster
-                                # Standalone hosts too: maintenance shuts guests down before a reboot.
-                                result["features"] = list(result.get("features") or []) + ["maintenance"]
+                                result = await os_update_check_reply(
+                                    bool((data or {}).get("refresh", True)),
+                                    check_updates=os_update.check_updates,
+                                    read_boot_id=usb_diagnostics.boot_id,
+                                    cluster_info=pve_cmds.cluster_info)
                             # Install selected packages.
                             elif cmd_type == "OS_UPDATE_APPLY_PACKAGES":
                                 result = await asyncio.to_thread(
@@ -2818,7 +2929,8 @@ class ProxmoxAgent:
                                     list((data or {}).get("packages") or []))
                             # Reboot.
                             elif cmd_type == "OS_REBOOT":
-                                result = await asyncio.to_thread(os_update.reboot_node)
+                                # Guarded: refused unless this host is in live HA maintenance with no guests.
+                                result = await os_reboot_guarded()
                             # Install all updates.
                             else:
                                 result = await asyncio.to_thread(os_update.apply_updates)
