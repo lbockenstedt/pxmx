@@ -3,9 +3,11 @@ can confirm a reboot really happened. The helper is driven with fake check/boot-
 callables: no real update check, no /proc read, no reboot."""
 import asyncio
 import importlib.util
+import importlib
 import json
 import os
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -23,6 +25,272 @@ sys.modules["pxmx_agent_src_bi.agent"] = agent
 _spec.loader.exec_module(agent)
 
 BOOT = "3f9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f42"
+
+
+def _scan_agent():
+    """Make an agent with only the scan and heartbeat state."""
+    instance = agent.ProxmoxAgent.__new__(agent.ProxmoxAgent)
+    instance._os_scan_wakeup = asyncio.Event()
+    instance._os_scan_task = None
+    instance._os_scan_signal = None
+    instance._os_scan_result = None
+    instance._os_scan_invalidated = False
+    return instance
+
+
+def _setup_scan(monkeypatch, check, boot=lambda: BOOT):
+    """Replace package and host probes with harmless deterministic fakes."""
+    os_update = importlib.import_module(f"{agent.__package__}.os_update")
+    monkeypatch.setattr(os_update, "check_updates", check)
+    monkeypatch.setattr(os_update, "_reboot_required", lambda: False)
+    monkeypatch.setattr(agent.usb_diagnostics, "boot_id", boot)
+    monkeypatch.setattr(agent.pve_cmds, "cluster_info", _no_cluster())
+
+
+def test_startup_scan_is_nonblocking_shared_and_boot_bound(monkeypatch):
+    """A concurrent poll cannot start a second scan or report stale success."""
+    entered, finish = threading.Event(), threading.Event()
+    calls = []
+
+    def check(refresh):
+        calls.append(refresh)
+        entered.set()
+        assert finish.wait(5)
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False}
+
+    _setup_scan(monkeypatch, check)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            pending = await instance._os_scan_check(False)
+            assert pending["status"] == "ERROR" and pending["scan_state"] == "scanning"
+            assert pending["os_update_scan"]["boot_id"] == BOOT
+            assert pending["os_update_scan"]["age_seconds"] is None
+            assert calls == [True]
+        finally:
+            finish.set()
+        await asyncio.wait_for(instance._os_scan_task, 5)
+        result = await instance._os_scan_check(False)
+        assert result["status"] == "SUCCESS"
+        assert result["scan_state"] == "completed"
+        assert result["boot_id"] == BOOT
+        assert result["scan_checked_at"] == result["os_update_scan"]["finished_at"]
+        assert result["os_update_scan"]["age_seconds"] >= 0
+        assert result["os_update_scan"]["scan_id"] == pending["os_update_scan"]["scan_id"]
+        assert calls == [True]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("warning", [
+    "package lists not refreshed: no privilege",
+    "apt-get update incomplete (exit 0): Some index files failed",
+    "apt-get update timed out after 180s",
+    "apt-get update failed: failure",
+])
+def test_failed_refresh_never_reports_completed(monkeypatch, warning):
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False, "warnings": [warning]})
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        reply = await instance._os_scan_check(False)
+        assert reply["status"] == "ERROR"
+        assert reply["scan_state"] == reply["os_update_scan"]["state"] == "error"
+        assert reply["os_update_scan"]["age_seconds"] is None
+        assert reply["os_update_scan"]["finished_at"] is not None
+    asyncio.run(scenario())
+
+
+def test_startup_scan_rejects_changed_or_unreadable_boot(monkeypatch):
+    boot = [BOOT]
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False}, lambda: boot[0])
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        boot[0] = "not-a-boot-id"
+        reply = await instance._os_scan_check(False)
+        assert reply["status"] == "ERROR" and reply["scan_state"] == "error"
+        assert instance._os_scan_result is None
+    asyncio.run(scenario())
+
+
+def test_explicit_refresh_rescans_and_invalidated_sample_is_not_reused(monkeypatch):
+    calls = []
+
+    def check(refresh):
+        calls.append(refresh)
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False}
+    _setup_scan(monkeypatch, check)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        first = await instance._os_scan_check(False)
+        refreshed = await instance._os_scan_check(True)
+        assert refreshed["os_update_scan"]["scan_id"] != first["os_update_scan"]["scan_id"]
+        instance._invalidate_os_scan()
+        after = await instance._os_scan_check(False)
+        assert after["os_update_scan"]["scan_id"] != refreshed["os_update_scan"]["scan_id"]
+        assert calls == [True, True, False]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("sample", [
+    {"status": "ERROR"},
+    {"status": "SUCCESS", "eligible": True},
+    {"status": "SUCCESS", "eligible": True, "reboot_required": False,
+     "apply_blocker": "package lists not refreshed; check APT sources and retry"},
+])
+def test_invalid_or_failed_sample_does_not_report_completion(monkeypatch, sample):
+    _setup_scan(monkeypatch, lambda _: sample)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        reply = await instance._os_scan_check(False)
+        assert reply["status"] == "ERROR"
+        assert reply["os_update_scan"]["state"] == "error"
+    asyncio.run(scenario())
+
+
+def test_heartbeat_wakes_on_completion_and_replays_on_reconnect(monkeypatch):
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False})
+    monkeypatch.setattr(agent, "collect_hw_identity", lambda: {})
+    monkeypatch.setattr(agent, "encode_frame", lambda _signer, frame: frame)
+
+    class Socket:
+        def __init__(self):
+            self.messages = asyncio.Queue()
+
+        async def send(self, frame):
+            await self.messages.put(frame)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance.agent_id = "node"
+        instance.signer = object()
+        instance.websocket = Socket()
+        instance._start_os_scan(True)
+        loop = asyncio.create_task(instance._heartbeat_loop())
+        first = await asyncio.wait_for(instance.websocket.messages.get(), 5)
+        await instance._os_scan_task
+        while first["payload"]["data"]["os_update_scan"]["state"] != "completed":
+            first = await asyncio.wait_for(instance.websocket.messages.get(), 5)
+        signal = first["payload"]["data"]["os_update_scan"]
+        assert signal["boot_id"] == BOOT and signal["finished_at"] is not None
+        loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop
+        instance.websocket = Socket()
+        loop = asyncio.create_task(instance._heartbeat_loop())
+        again = await asyncio.wait_for(instance.websocket.messages.get(), 5)
+        repeated = again["payload"]["data"]["os_update_scan"]
+        assert repeated["scan_id"] == signal["scan_id"]
+        assert repeated["age_seconds"] >= signal["age_seconds"] >= 0
+        loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await loop
+    asyncio.run(scenario())
+
+
+def test_cached_package_sample_uses_live_maintenance_metadata(monkeypatch):
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False,
+        "maintenance_status": {"status": "stale"}})
+    maintenance = [{"status": "first"}, {"status": "second"}]
+    reboot = iter([False, True])
+    updater = importlib.import_module(f"{agent.__package__}.os_update")
+    monkeypatch.setattr(updater, "_reboot_required", lambda: next(reboot))
+
+    async def cluster():
+        return {"name": "cluster"}
+
+    async def current_status(_action):
+        return maintenance.pop(0)
+
+    monkeypatch.setattr(agent.pve_cmds, "cluster_info", cluster)
+    monkeypatch.setattr(agent.pve_cmds, "node_maintenance", current_status)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        first = await instance._os_scan_check(False)
+        second = await instance._os_scan_check(False)
+        assert first["maintenance_status"]["status"] == "first"
+        assert second["maintenance_status"]["status"] == "second"
+        assert first["reboot_required"] is False
+        assert second["reboot_required"] is True
+        assert first["boot_id"] == second["boot_id"] == BOOT
+        assert first["os_update_scan"]["scan_id"] == second["os_update_scan"]["scan_id"]
+        assert second["os_update_scan"]["age_seconds"] >= first["os_update_scan"]["age_seconds"]
+    asyncio.run(scenario())
+
+
+def test_agent_run_starts_scan_before_connecting(monkeypatch):
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False})
+
+    async def idle(*_args):
+        await asyncio.Event().wait()
+
+    async def stop_before_connect():
+        raise RuntimeError("test stops before connecting")
+
+    monkeypatch.setattr(agent.remote_usb, "run_loop", idle)
+    monkeypatch.setattr(agent.host_tuning, "apply_all", lambda: None)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._asyncio_exception_relay = lambda *_args: None
+        instance._clear_healthy_marker = lambda: None
+        instance._update_check_loop = idle
+        instance._sd_watchdog_loop = idle
+        instance._slow_jobs_loop = idle
+        instance._resolve_spoke_url = stop_before_connect
+        with pytest.raises(RuntimeError, match="test stops before connecting"):
+            await instance.run()
+        await instance._os_scan_task
+        assert instance._os_scan_snapshot()["state"] == "completed"
+    asyncio.run(scenario())
+
+
+def test_invalidated_sample_is_not_returned_during_metadata_lookup(monkeypatch):
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False})
+
+    async def scenario():
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def cluster():
+            entered.set()
+            await finish.wait()
+            return {}
+
+        monkeypatch.setattr(agent.pve_cmds, "cluster_info", cluster)
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        pending = asyncio.create_task(instance._os_scan_check(False))
+        await entered.wait()
+        instance._invalidate_os_scan()
+        finish.set()
+        result = await pending
+        assert result["status"] == "ERROR"
+        assert result["os_update_scan"]["state"] == "error"
+        assert result["os_update_scan"]["age_seconds"] is None
+    asyncio.run(scenario())
 
 
 def _check(features=None, updates=None):

@@ -48,6 +48,7 @@ import re
 import ssl
 import uuid
 import time
+import importlib
 import logging
 import psutil
 import argparse
@@ -718,6 +719,11 @@ class ProxmoxAgent:
         # Set when a maintenance/OS/reboot command has been answered, so the one telemetry loop
         # refreshes now instead of waiting out its interval. Cleared at the start of each pass.
         self._telemetry_wakeup = asyncio.Event()
+        self._os_scan_wakeup = asyncio.Event()
+        self._os_scan_task = None
+        self._os_scan_signal = None
+        self._os_scan_result = None
+        self._os_scan_invalidated = False
         # 5s TTL memo for /cluster/resources: the telemetry loop calls
         # get_vm_list() and get_node_stats() back-to-back every ~60s, and BOTH
         # issued a separate pvesh /cluster/resources round-trip — doubling the
@@ -2393,6 +2399,7 @@ class ProxmoxAgent:
         self._clear_healthy_marker()
         backoff = 5
         _consecutive_auth_fails = 0
+        self._start_os_scan(True)
         # Start the self-update and systemd watchdog loops.
         asyncio.create_task(self._update_check_loop())
         asyncio.create_task(self._sd_watchdog_loop())
@@ -2962,14 +2969,15 @@ class ProxmoxAgent:
                                           "message": f"refusing to {verb}: {busy}"}
                             # Check: list updates and add cluster info.
                             elif cmd_type == "OS_UPDATE_CHECK":
-                                result = await os_update_check_reply(
-                                    bool((data or {}).get("refresh", True)),
-                                    check_updates=os_update.check_updates,
-                                    read_boot_id=usb_diagnostics.boot_id,
-                                    cluster_info=pve_cmds.cluster_info,
-                                    maintenance_status=pve_cmds.node_maintenance)
+                                result = await self._os_scan_check(
+                                    bool((data or {}).get("refresh", True)))
+                            elif (cmd_type in ("OS_UPDATE_APPLY", "OS_UPDATE_APPLY_PACKAGES")
+                                  and self._os_scan_task and not self._os_scan_task.done()):
+                                result = {"status": "ERROR", "busy": True,
+                                          "message": "OS update scan is running; retry after it finishes"}
                             # Install selected packages.
                             elif cmd_type == "OS_UPDATE_APPLY_PACKAGES":
+                                self._invalidate_os_scan()
                                 result = await asyncio.to_thread(
                                     os_update.apply_updates,
                                     list((data or {}).get("packages") or []))
@@ -2979,6 +2987,7 @@ class ProxmoxAgent:
                                 result = await os_reboot_guarded()
                             # Install all updates.
                             else:
+                                self._invalidate_os_scan()
                                 result = await asyncio.to_thread(os_update.apply_updates)
                             # Tag the reply with this node.
                             result.setdefault("status", "SUCCESS")
@@ -3506,21 +3515,150 @@ class ProxmoxAgent:
                 # during the disconnect gap are buffered and flushed on the next
                 # connect, instead of being dropped.
 
+    def _start_os_scan(self, refresh: bool) -> None:
+        """Start one agent-owned scan without delaying the connection loop."""
+        self._os_scan_result = None
+        self._os_scan_invalidated = False
+        self._os_scan_signal = {
+            "schema": "pxmx-os-update-scan-v1", "scan_id": str(uuid.uuid4()),
+            "state": "scanning", "boot_id": "", "started_at": time.time(),
+            "finished_at": None, "refresh": refresh,
+        }
+        self._os_scan_wakeup.set()
+        self._os_scan_task = asyncio.create_task(self._run_os_scan())
+
+    async def _run_os_scan(self) -> None:
+        """Collect one boot-bound package sample and publish its lifecycle."""
+        signal = self._os_scan_signal
+        failure = "package inventory failed; check the agent logs"
+        try:
+            failure = "kernel boot identity unavailable"
+            boot = await asyncio.to_thread(usb_diagnostics.boot_id)
+            boot = boot.strip().lower() if isinstance(boot, str) else ""
+            if not _looks_like_boot_id(boot):
+                raise ValueError("kernel boot identity unavailable")
+            signal["boot_id"] = boot
+            self._os_scan_wakeup.set()
+            failure = "package inventory failed; check the agent logs"
+            updater = await asyncio.to_thread(importlib.import_module, ".os_update", __package__)
+            result = await asyncio.to_thread(updater.check_updates, signal["refresh"])
+            failure = "kernel boot identity changed or unavailable"
+            after = await asyncio.to_thread(usb_diagnostics.boot_id)
+            if not isinstance(after, str) or after.strip().lower() != boot:
+                raise ValueError("kernel boot identity changed or unavailable")
+            failure = "package inventory failed; check the agent logs"
+            if (not isinstance(result, dict) or result.get("status") != "SUCCESS"
+                    or not isinstance(result.get("eligible"), bool)
+                    or not isinstance(result.get("reboot_required"), bool)):
+                raise ValueError("package inventory failed")
+            warnings = result.get("warnings") or []
+            blocker = result.get("apply_blocker") or ""
+            failure = "package list refresh incomplete; check APT sources and agent logs"
+            if signal["refresh"] and (
+                    not isinstance(warnings, list)
+                    or any(not isinstance(w, str) or w.startswith(
+                        ("package lists not refreshed:", "apt-get update "))
+                           for w in warnings)):
+                raise ValueError("package list refresh incomplete")
+            if signal["refresh"] and (not isinstance(blocker, str)
+                                      or blocker.startswith("package lists not refreshed")):
+                raise ValueError("package list refresh incomplete")
+            self._os_scan_result = dict(result)
+            self._os_scan_result_at = time.monotonic()
+            signal["state"] = "completed"
+        except Exception as exc:  # noqa: BLE001 — expose failure, not a stale inventory
+            logger.warning("OS update scan failed (%s)", type(exc).__name__)
+            self._os_scan_result = None
+            signal["state"] = "error"
+            signal["error"] = failure
+        finally:
+            signal["finished_at"] = time.time()
+            self._os_scan_wakeup.set()
+
+    def _invalidate_os_scan(self) -> None:
+        """Invalidate the cached sample before a package-changing operation."""
+        self._os_scan_result = None
+        self._os_scan_invalidated = True
+        if self._os_scan_signal:
+            self._os_scan_signal = {**self._os_scan_signal, "state": "error"}
+        self._os_scan_wakeup.set()
+
+    def _os_scan_snapshot(self) -> Dict[str, Any]:
+        """Report elapsed sample age using this agent's monotonic clock."""
+        signal = dict(self._os_scan_signal)
+        signal["age_seconds"] = (max(0.0, time.monotonic() - self._os_scan_result_at)
+                                 if signal["state"] == "completed" else None)
+        return signal
+
+    async def _os_scan_check(self, refresh: bool) -> Dict[str, Any]:
+        """Return a live or same-boot cached result without overlapping scans."""
+        task = self._os_scan_task
+        if task and not task.done():
+            return {"status": "ERROR", "message": "OS update scan is running",
+                    "scan_state": "scanning", "boot_id": self._os_scan_signal["boot_id"],
+                    "os_update_scan": self._os_scan_snapshot()}
+        if refresh or self._os_scan_signal is None or self._os_scan_invalidated:
+            self._start_os_scan(refresh)
+            await asyncio.shield(self._os_scan_task)
+        elif (self._os_scan_result is not None
+              and time.monotonic() - self._os_scan_result_at > 300):
+            self._start_os_scan(False)
+            await asyncio.shield(self._os_scan_task)
+        signal = self._os_scan_snapshot()
+        if signal["state"] != "completed" or self._os_scan_result is None:
+            return {"status": "ERROR", "message": "OS update scan unavailable or failed",
+                    "scan_state": "error", "boot_id": signal["boot_id"],
+                    "os_update_scan": signal}
+        sample = dict(self._os_scan_result)
+        try:
+            result = await os_update_check_reply(
+                refresh, check_updates=lambda _: sample,
+                read_boot_id=usb_diagnostics.boot_id, cluster_info=pve_cmds.cluster_info,
+                maintenance_status=pve_cmds.node_maintenance)
+            updater = await asyncio.to_thread(importlib.import_module, ".os_update", __package__)
+            result["reboot_required"] = await asyncio.to_thread(updater._reboot_required)
+        except Exception as exc:  # noqa: BLE001 — preserve scan provenance on metadata failure
+            logger.warning("OS update status metadata unavailable (%s)", type(exc).__name__)
+            signal = self._os_scan_snapshot()
+            return {"status": "ERROR", "message": "OS update status metadata unavailable",
+                    "scan_state": signal["state"], "boot_id": signal["boot_id"],
+                    "os_update_scan": signal}
+        current = self._os_scan_snapshot()
+        if current["scan_id"] != signal["scan_id"] or current["state"] != "completed":
+            return {"status": "ERROR", "message": "OS update sample changed during check",
+                    "scan_state": current["state"], "boot_id": current["boot_id"],
+                    "os_update_scan": current}
+        if result.get("boot_id") != signal["boot_id"]:
+            self._invalidate_os_scan()
+            self._os_scan_signal["boot_id"] = ""
+            return {"status": "ERROR", "message": "OS update sample boot identity unavailable",
+                    "scan_state": "error", "boot_id": "",
+                    "os_update_scan": self._os_scan_snapshot()}
+        signal = self._os_scan_snapshot()
+        result.update(scan_state="completed", scan_checked_at=signal["finished_at"],
+                      os_update_scan=signal)
+        return result
+
     async def _heartbeat_loop(self):
         """Send a heartbeat every 30 seconds until the socket fails."""
         # Loop until cancelled or a send fails.
         while True:
             try:
+                self._os_scan_wakeup.clear()
                 # Build and send the heartbeat, then wait.
+                data = await asyncio.get_running_loop().run_in_executor(None, collect_hw_identity)
+                if self._os_scan_signal is not None:
+                    data["os_update_scan"] = self._os_scan_snapshot()
                 msg = {
                     "header": {"message_id": str(uuid.uuid4()), "timestamp": time.time(),
                                "sender_id": self.agent_id, "destination_id": "pxmx-spoke"},
-                    "payload": {"type": "AGENT_HEARTBEAT",
-                                "data": await asyncio.get_running_loop().run_in_executor(
-                                    None, collect_hw_identity)},
+                    "payload": {"type": "AGENT_HEARTBEAT", "data": data},
                 }
                 await self.websocket.send(encode_frame(self.signer, msg))
-                await asyncio.sleep(30)
+                try:
+                    await asyncio.wait_for(self._os_scan_wakeup.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    pass
             # Let cancellation through.
             except asyncio.CancelledError:
                 raise
