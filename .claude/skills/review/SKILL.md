@@ -72,13 +72,13 @@ example `<session folder>/files/review/<repo>`).
    > git repo at `<repo path>`; read any file there to check a claim before
    > rejecting on it. Reply with only the JSON object the prompt asks for.
 
-   **Preliminary reviewer settings stay local:**
-   Private/local preliminary reviewer selection is owner-defined, not
-   prescribed by shared GitHub rules or `.github/model-policy.json`.
-   Workstation/user preferences and AB's saved application settings determine
-   whether those reviewers run and which private models/endpoints they use.
-   This skill does not require a private/local pass before the cloud ladder.
-   AB's saved routing and runtime implementation are unchanged.
+   **Local preliminary review is optional:**
+   In any interactive harness, including Claude, Copilot and agy, the
+   session may offer the user an opt-in when an eligible local LLM worker
+   is available. A local review is never required, including when no worker
+   is available or the user declines. User preferences determine the local
+   model or endpoint; this does not change AB's saved routing or impose a
+   local-review requirement on AB.
 
    Shared policy still requires both final frontier approvals at 0.90 or
    more, the spend gate and paid review limits. Sensitive diffs must never
@@ -232,8 +232,9 @@ example `<session folder>/files/review/<repo>`).
      panels must still Approve at 0.90 or more for a normal push: unlimited
      useful local preparation does not lower that bar.
 
-   If the frontier reviewer still fails after a re-run, stop and report that the reviewers could not
-   run (model, auth or tool error), not a finding.
+   If the frontier reviewer still fails after a re-run, queue or stop and
+   report that the reviewers could not run (model, auth or tool error), not a
+   finding or a pass.
 7. Push only once both panels pass, unless a human explicitly overrides the
    review gate for this change after being told the missing approvals and
    open findings (fleet rule 1.5). Record that permission and the findings

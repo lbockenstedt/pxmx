@@ -47,10 +47,14 @@ live in the synced skills directory registered in `.agents/skills.json`.
      stops at the first failure. GitHub CI is the backstop, not the first
      place a failure shows up. Install it as a pre-push hook with
      `smoke.sh --install-hook`.
-   - A local AI session (in any harness) also runs the
-     `review` skill before every push to dev or onto a promotion branch, and
-     pushes only when both of AB's review panels approve, except for a live
-     outage (rule 7) or an explicit human override for that change. Before
+   - A local AI session (in any harness) also runs the `review` skill before
+     every push to dev or onto a promotion branch. Normally Panel 1 is
+     skeptical; Panel 2 is state-logic and runs only after Panel 1 passes.
+     Both panels require a frontier `Approve` at 0.90 or more; a cheap or
+     local verdict never passes a panel alone. No verdict is not a pass:
+     retry; if a frontier verdict remains unavailable, queue/stop. Exceptions
+     are a live outage (rule 7) or an
+     explicit human override for that change. Before
      an override, explain the missing approvals and open findings to the
      person; record their permission and the findings in the PR or commit,
      and open a separate issue for each deferred finding. The override does

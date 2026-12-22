@@ -211,11 +211,19 @@ finding. Never write your own review prompt: the `review` skill uses AB's own
 prompts, rules, and specialist checklists via `ab/scripts/local_review.py`, so
 local reviews and AB never drift.
 
-Each panel gets ONE reviewer at a time from the `review` section of
-`.github/model-policy.json`: the cheap model first as a filter, then a
-frontier model of another vendor, whose `Approve` at `0.90` or more normally
-gates the push. Private/local preliminary reviewers are selected only through
-local preferences or application settings and never replace frontier approval.
+Normally Panel 1 is skeptical; Panel 2 is state-logic and runs only after
+Panel 1 passes. Each panel gets ONE reviewer at a time from the `review`
+section of `.github/model-policy.json`: the cheap model first as a filter,
+then a frontier model of another vendor. Only a frontier `Approve` at `0.90`
+or more passes a panel; a cheap or local verdict never passes a panel alone.
+No verdict is not a pass: retry; if a frontier verdict remains unavailable,
+queue/stop.
+
+In any interactive harness, a session may offer the user an opt-in to a
+preliminary local review when an eligible
+local LLM worker is available. Such a review is never required, including
+when no worker is available or the user declines. This interactive guidance
+does not change AB's saved application settings or impose a local review on AB.
 An override is not an automated AB approval and does not change AB's review bar,
 smoke, CI, or branch protections. When AB's review changes, change it in `ab`
 (`pr_review.py`, `fix_engine.py`), not here.
