@@ -562,6 +562,25 @@ def _looks_like_boot_id(value: str) -> bool:
     return str(parsed) == value.lower()
 
 
+def _strict_reboot_required(stat=os.lstat) -> bool:
+    """Treat unreadable reboot markers as unknown, not as absent."""
+    for path in ("/var/run/reboot-required", "/run/reboot-required"):
+        try:
+            stat(path)
+            return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _unknown_live_status(scan_id: str, error: str) -> Dict[str, Any]:
+    """Keep independently sampled status unknown when boot binding fails."""
+    unknown = {"state": "unknown", "value": None, "error": error}
+    return {"schema": "pxmx-os-live-status-v1", "scan_id": scan_id,
+            "boot_id": dict(unknown), "reboot_required": dict(unknown),
+            "maintenance": dict(unknown)}
+
+
 async def os_update_check_reply(refresh: bool, *, check_updates, read_boot_id, cluster_info,
                                 maintenance_status=None) -> Dict[str, Any]:
     """Build the OS_UPDATE_CHECK reply: the update list, cluster info, the maintenance feature,
@@ -3656,6 +3675,12 @@ class ProxmoxAgent:
                 break
             if (refresh or self._os_scan_signal is None or self._os_scan_invalidated
                     or self._os_scan_signal["state"] == "error"):
+                if time.monotonic() >= deadline:
+                    signal = self._os_scan_snapshot() if self._os_scan_signal else None
+                    return {"status": "ERROR", "message": "OS update scan wait timed out",
+                            "scan_state": signal["state"] if signal else "unknown",
+                            "boot_id": signal["boot_id"] if signal else "",
+                            "os_update_scan": signal}
                 self._start_os_scan(refresh)
                 continue
             if (self._os_scan_result is not None
@@ -3670,31 +3695,68 @@ class ProxmoxAgent:
                     "os_update_scan": signal}
         sample = dict(self._os_scan_result)
         try:
+            before_boot = await asyncio.to_thread(usb_diagnostics.boot_id)
             result = await os_update_check_reply(
                 refresh, check_updates=lambda _: sample,
                 read_boot_id=usb_diagnostics.boot_id, cluster_info=pve_cmds.cluster_info,
                 maintenance_status=pve_cmds.node_maintenance)
             updater = await asyncio.to_thread(importlib.import_module, ".os_update", __package__)
             result["reboot_required"] = await asyncio.to_thread(updater._reboot_required)
+            try:
+                marker = await asyncio.to_thread(_strict_reboot_required)
+                marker_status = {"state": "verified", "value": marker}
+            except OSError:
+                marker_status = {"state": "unknown", "value": None,
+                                 "error": "reboot_marker_unavailable"}
+            after_boot = await asyncio.to_thread(usb_diagnostics.boot_id)
         except Exception as exc:  # noqa: BLE001 — preserve scan provenance on metadata failure
             logger.warning("OS update status metadata unavailable (%s)", type(exc).__name__)
             signal = self._os_scan_snapshot()
             return {"status": "ERROR", "message": "OS update status metadata unavailable",
                     "scan_state": signal["state"], "boot_id": signal["boot_id"],
-                    "os_update_scan": signal}
+                    "os_update_scan": signal,
+                    "live_status": _unknown_live_status(signal["scan_id"], "live_status_unavailable")}
         current = self._os_scan_snapshot()
         if current["scan_id"] != signal["scan_id"] or current["state"] != signal["state"]:
             return {"status": "ERROR", "message": "OS update sample changed during check",
                     "scan_state": current["state"], "boot_id": current["boot_id"],
-                    "os_update_scan": current}
+                    "os_update_scan": current,
+                    "live_status": _unknown_live_status(current["scan_id"], "sample_changed")}
         if result.get("boot_id") != signal["boot_id"]:
             self._invalidate_os_scan()
             self._os_scan_signal["boot_id"] = ""
             return {"status": "ERROR", "message": "OS update sample boot identity unavailable",
                     "scan_state": "error", "boot_id": "",
-                    "os_update_scan": self._os_scan_snapshot()}
+                    "os_update_scan": self._os_scan_snapshot(),
+                    "live_status": _unknown_live_status(signal["scan_id"], "boot_identity_unavailable")}
+        same_boot = (isinstance(before_boot, str) and isinstance(after_boot, str)
+                     and before_boot.strip().lower() == signal["boot_id"]
+                     and after_boot.strip().lower() == signal["boot_id"])
+        if not same_boot:
+            self._invalidate_os_scan()
+            self._os_scan_signal["boot_id"] = ""
+            return {"status": "ERROR", "message": "OS update live status boot identity unavailable",
+                    "scan_state": "error", "boot_id": "",
+                    "os_update_scan": self._os_scan_snapshot(),
+                    "live_status": _unknown_live_status(signal["scan_id"], "boot_identity_unavailable")}
+        maintenance = result.get("maintenance_status")
+        if not result.get("pve_cluster"):
+            maintenance_proof = {"state": "not_applicable", "value": None}
+        elif (isinstance(maintenance, dict) and maintenance.get("status") == "SUCCESS"
+              and maintenance.get("clustered") is True
+              and all(type(maintenance.get(key)) is bool for key in
+                      ("maintenance", "draining", "busy", "maintenance_intent_pending"))):
+            maintenance_proof = {"state": "verified", "value": maintenance}
+        else:
+            maintenance_proof = {"state": "unknown", "value": None,
+                                 "error": "maintenance_status_unavailable"}
         signal = self._os_scan_snapshot()
-        result.update(scan_state=signal["state"], os_update_scan=signal)
+        result.update(scan_state=signal["state"], os_update_scan=signal,
+                      live_status={"schema": "pxmx-os-live-status-v1",
+                                   "scan_id": signal["scan_id"],
+                                   "boot_id": {"state": "verified", "value": signal["boot_id"]},
+                                   "reboot_required": marker_status,
+                                   "maintenance": maintenance_proof})
         if signal["state"] == "completed":
             result["scan_checked_at"] = signal["finished_at"]
         return result

@@ -299,6 +299,105 @@ def test_cancelled_check_does_not_cancel_shared_scan(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_strict_reboot_marker_does_not_hide_access_errors():
+    def missing(_path):
+        raise FileNotFoundError()
+
+    def denied(_path):
+        raise PermissionError()
+
+    assert agent._strict_reboot_required(missing) is False
+    assert agent._strict_reboot_required(lambda _path: object()) is True
+    with pytest.raises(PermissionError):
+        agent._strict_reboot_required(denied)
+    calls = iter([FileNotFoundError(), PermissionError()])
+
+    def missing_then_denied(_path):
+        raise next(calls)
+
+    with pytest.raises(PermissionError):
+        agent._strict_reboot_required(missing_then_denied)
+
+
+def test_live_status_is_boot_bound_and_reports_marker_failure(monkeypatch):
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False})
+
+    def denied():
+        raise PermissionError()
+    monkeypatch.setattr(agent, "_strict_reboot_required", denied)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        reply = await instance._os_scan_check(False)
+        live = reply["live_status"]
+        assert live["schema"] == "pxmx-os-live-status-v1"
+        assert live["scan_id"] == reply["os_update_scan"]["scan_id"]
+        assert live["boot_id"] == {"state": "verified", "value": BOOT}
+        assert live["reboot_required"] == {
+            "state": "unknown", "value": None, "error": "reboot_marker_unavailable"}
+        assert live["maintenance"] == {"state": "not_applicable", "value": None}
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_live_maintenance_requires_valid_cluster_status(monkeypatch, valid):
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False})
+    monkeypatch.setattr(agent, "_strict_reboot_required", lambda: True)
+    maintenance = {"status": "SUCCESS", "clustered": True, "maintenance": False,
+                   "draining": False, "busy": False, "maintenance_intent_pending": False}
+    if not valid:
+        maintenance["busy"] = None
+
+    async def cluster():
+        return {"name": "cluster"}
+
+    async def status(_action):
+        return maintenance
+
+    monkeypatch.setattr(agent.pve_cmds, "cluster_info", cluster)
+    monkeypatch.setattr(agent.pve_cmds, "node_maintenance", status)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        reply = await instance._os_scan_check(False)
+        assert reply["live_status"]["reboot_required"] == {"state": "verified", "value": True}
+        actual = reply["live_status"]["maintenance"]
+        if valid:
+            assert actual == {"state": "verified", "value": maintenance}
+        else:
+            assert actual == {"state": "unknown", "value": None,
+                              "error": "maintenance_status_unavailable"}
+    asyncio.run(scenario())
+
+
+def test_live_status_changed_boot_fails_closed(monkeypatch):
+    boot = [BOOT]
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False}, lambda: boot[0])
+
+    def marker():
+        boot[0] = "bf9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f42"
+        return False
+    monkeypatch.setattr(agent, "_strict_reboot_required", marker)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        reply = await instance._os_scan_check(False)
+        assert reply["status"] == "ERROR"
+        assert all(reply["live_status"][key]["state"] == "unknown"
+                   for key in ("boot_id", "reboot_required", "maintenance"))
+        assert instance._os_scan_snapshot()["refresh_state"] == "unknown"
+    asyncio.run(scenario())
+
+
 def test_startup_scan_rejects_changed_or_unreadable_boot(monkeypatch):
     boot = [BOOT]
     _setup_scan(monkeypatch, lambda _: {
@@ -333,6 +432,9 @@ def test_explicit_refresh_rescans_and_invalidated_sample_is_not_reused(monkeypat
         instance._invalidate_os_scan()
         after = await instance._os_scan_check(False)
         assert after["os_update_scan"]["scan_id"] != refreshed["os_update_scan"]["scan_id"]
+        assert after["os_update_scan"]["state"] == "completed"
+        assert after["os_update_scan"]["refresh_state"] == "unknown"
+        assert after["live_status"]["boot_id"] == {"state": "verified", "value": BOOT}
         assert calls == [True, True, False]
     asyncio.run(scenario())
 
