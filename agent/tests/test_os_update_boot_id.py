@@ -35,6 +35,11 @@ def _scan_agent():
     instance._os_scan_signal = None
     instance._os_scan_result = None
     instance._os_scan_invalidated = False
+    instance._os_refresh_state = "unknown"
+    instance._os_refresh_at = None
+    instance._os_refresh_boot_id = ""
+    instance._os_refresh_warnings = []
+    instance._os_refresh_blocker = ""
     return instance
 
 
@@ -65,21 +70,24 @@ def test_startup_scan_is_nonblocking_shared_and_boot_bound(monkeypatch):
         instance._start_os_scan(True)
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            pending = await instance._os_scan_check(False)
-            assert pending["status"] == "ERROR" and pending["scan_state"] == "scanning"
-            assert pending["os_update_scan"]["boot_id"] == BOOT
-            assert pending["os_update_scan"]["age_seconds"] is None
+            signal = instance._os_scan_snapshot()
+            pending = asyncio.create_task(instance._os_scan_check(False))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            assert signal["state"] == "scanning" and signal["boot_id"] == BOOT
+            assert signal["age_seconds"] is None
             assert calls == [True]
         finally:
             finish.set()
-        await asyncio.wait_for(instance._os_scan_task, 5)
-        result = await instance._os_scan_check(False)
+        result = await asyncio.wait_for(pending, 5)
         assert result["status"] == "SUCCESS"
         assert result["scan_state"] == "completed"
         assert result["boot_id"] == BOOT
         assert result["scan_checked_at"] == result["os_update_scan"]["finished_at"]
         assert result["os_update_scan"]["age_seconds"] >= 0
-        assert result["os_update_scan"]["scan_id"] == pending["os_update_scan"]["scan_id"]
+        assert result["os_update_scan"]["scan_id"] == signal["scan_id"]
+        assert result["os_update_scan"]["refresh_state"] == "succeeded"
+        assert result["os_update_scan"]["refresh_age_seconds"] >= 0
         assert calls == [True]
     asyncio.run(scenario())
 
@@ -90,19 +98,204 @@ def test_startup_scan_is_nonblocking_shared_and_boot_bound(monkeypatch):
     "apt-get update timed out after 180s",
     "apt-get update failed: failure",
 ])
-def test_failed_refresh_never_reports_completed(monkeypatch, warning):
-    _setup_scan(monkeypatch, lambda _: {
-        "status": "SUCCESS", "eligible": True, "reboot_required": False, "warnings": [warning]})
+def test_failed_refresh_preserves_diagnostics_and_refresh_failure(monkeypatch, warning):
+    def check(refresh):
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False,
+                "warnings": [warning] if refresh else [],
+                "apply_blocker": "package lists not refreshed; check APT sources" if refresh else "",
+                "features": ["fix_access"], "helper_needs_upgrade": True,
+                "packages": [{"name": "pending"}]}
+    _setup_scan(monkeypatch, check)
 
     async def scenario():
         instance = _scan_agent()
         instance._start_os_scan(True)
         await instance._os_scan_task
+        failed = instance._os_scan_snapshot()
+        assert failed["state"] == "error" and failed["refresh_state"] == "failed"
+        assert failed["refresh_age_seconds"] is None
         reply = await instance._os_scan_check(False)
-        assert reply["status"] == "ERROR"
-        assert reply["scan_state"] == reply["os_update_scan"]["state"] == "error"
-        assert reply["os_update_scan"]["age_seconds"] is None
+        assert reply["status"] == "SUCCESS" and reply["scan_state"] == "completed"
+        assert reply["os_update_scan"]["refresh_state"] == "failed"
+        assert reply["os_update_scan"]["refresh_age_seconds"] is None
         assert reply["os_update_scan"]["finished_at"] is not None
+        assert reply["warnings"] == [warning]
+        assert reply["apply_blocker"] == "package lists not refreshed; check APT sources"
+        assert reply["packages"] == [{"name": "pending"}]
+        assert "fix_access" in reply["features"] and reply["helper_needs_upgrade"]
+    asyncio.run(scenario())
+
+
+def test_inflight_failed_refresh_preserves_legacy_inventory(monkeypatch):
+    entered, finish = threading.Event(), threading.Event()
+
+    def check(refresh):
+        assert refresh is True
+        entered.set()
+        assert finish.wait(5)
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False,
+                "warnings": ["package lists not refreshed: use Fix access"],
+                "apply_blocker": "use Fix access", "features": ["fix_access"],
+                "packages": [{"name": "pending"}]}
+    _setup_scan(monkeypatch, check)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            pending = asyncio.create_task(instance._os_scan_check(True))
+            await asyncio.sleep(0)
+            assert not pending.done()
+        finally:
+            finish.set()
+        reply = await asyncio.wait_for(pending, 5)
+        assert reply["status"] == "SUCCESS"
+        assert reply["scan_state"] == reply["os_update_scan"]["state"] == "error"
+        assert reply["os_update_scan"]["refresh_state"] == "failed"
+        assert reply["packages"] == [{"name": "pending"}]
+        assert reply["warnings"] == ["package lists not refreshed: use Fix access"]
+        assert reply["apply_blocker"] == "use Fix access"
+        assert "fix_access" in reply["features"]
+    asyncio.run(scenario())
+
+
+def test_timed_out_wait_does_not_cancel_or_duplicate_scan(monkeypatch):
+    entered, finish = threading.Event(), threading.Event()
+    calls = []
+
+    def check(refresh):
+        calls.append(refresh)
+        entered.set()
+        assert finish.wait(5)
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False}
+    _setup_scan(monkeypatch, check)
+    monkeypatch.setattr(agent, "_OS_SCAN_REPLY_TIMEOUT_S", 0.01)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            first = await instance._os_scan_check(False)
+            second = await instance._os_scan_check(True)
+            assert first["status"] == second["status"] == "ERROR"
+            assert first["scan_state"] == second["scan_state"] == "scanning"
+            assert not instance._os_scan_task.done() and calls == [True]
+        finally:
+            finish.set()
+        await asyncio.wait_for(instance._os_scan_task, 5)
+        assert instance._os_scan_snapshot()["state"] == "completed"
+    asyncio.run(scenario())
+
+
+def test_refresh_provenance_survives_false_checks_and_resets(monkeypatch):
+    calls = []
+
+    def check(refresh):
+        calls.append(refresh)
+        failed = refresh and calls.count(True) == 1
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False,
+                "warnings": ["apt-get update incomplete (exit 1)"] if failed else []}
+    _setup_scan(monkeypatch, check)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        assert instance._os_scan_snapshot()["refresh_state"] == "failed"
+        after_false = await instance._os_scan_check(False)
+        assert after_false["os_update_scan"]["refresh_state"] == "failed"
+        recovered = await instance._os_scan_check(True)
+        assert recovered["os_update_scan"]["refresh_state"] == "succeeded"
+        assert recovered["os_update_scan"]["refresh_age_seconds"] >= 0
+        instance._os_scan_result_at -= 301
+        later = await instance._os_scan_check(False)
+        assert calls == [True, False, True, False]
+        assert later["os_update_scan"]["refresh_age_seconds"] >= recovered["os_update_scan"]["refresh_age_seconds"]
+        instance._invalidate_os_scan()
+        invalidated = instance._os_scan_snapshot()
+        assert invalidated["refresh_state"] == "unknown"
+        assert invalidated["refresh_age_seconds"] is None
+    asyncio.run(scenario())
+
+
+def test_refresh_provenance_is_not_carried_to_new_boot(monkeypatch):
+    boot = [BOOT]
+    _setup_scan(monkeypatch, lambda _: {
+        "status": "SUCCESS", "eligible": True, "reboot_required": False}, lambda: boot[0])
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        await instance._os_scan_task
+        assert instance._os_scan_snapshot()["refresh_state"] == "succeeded"
+        boot[0] = "bf9c2b1e-0a7d-4c55-9e21-6b8d7a0c1f42"
+        instance._os_scan_result_at -= 301
+        reply = await instance._os_scan_check(False)
+        assert reply["status"] == "SUCCESS"
+        assert reply["os_update_scan"]["refresh_state"] == "unknown"
+        assert reply["os_update_scan"]["refresh_age_seconds"] is None
+    asyncio.run(scenario())
+
+
+def test_concurrent_refresh_requests_after_inventory_share_one_refresh(monkeypatch):
+    inventory_entered, inventory_finish = threading.Event(), threading.Event()
+    refresh_entered, refresh_finish = threading.Event(), threading.Event()
+    calls = []
+
+    def check(refresh):
+        calls.append(refresh)
+        entered, finish = ((refresh_entered, refresh_finish) if refresh
+                           else (inventory_entered, inventory_finish))
+        entered.set()
+        assert finish.wait(5)
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False}
+    _setup_scan(monkeypatch, check)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(False)
+        try:
+            assert await asyncio.to_thread(inventory_entered.wait, 5)
+            waiters = [asyncio.create_task(instance._os_scan_check(True)) for _ in range(2)]
+            await asyncio.sleep(0)
+            inventory_finish.set()
+            assert await asyncio.to_thread(refresh_entered.wait, 5)
+            assert calls == [False, True]
+        finally:
+            inventory_finish.set()
+            refresh_finish.set()
+        replies = await asyncio.wait_for(asyncio.gather(*waiters), 5)
+        assert all(reply["status"] == "SUCCESS" for reply in replies)
+        assert calls == [False, True]
+    asyncio.run(scenario())
+
+
+def test_cancelled_check_does_not_cancel_shared_scan(monkeypatch):
+    entered, finish = threading.Event(), threading.Event()
+
+    def check(refresh):
+        entered.set()
+        assert finish.wait(5)
+        return {"status": "SUCCESS", "eligible": True, "reboot_required": False}
+    _setup_scan(monkeypatch, check)
+
+    async def scenario():
+        instance = _scan_agent()
+        instance._start_os_scan(True)
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            waiter = asyncio.create_task(instance._os_scan_check(False))
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert not instance._os_scan_task.done()
+        finally:
+            finish.set()
+        await asyncio.wait_for(instance._os_scan_task, 5)
+        assert instance._os_scan_snapshot()["state"] == "completed"
     asyncio.run(scenario())
 
 
@@ -157,9 +350,9 @@ def test_invalid_or_failed_sample_does_not_report_completion(monkeypatch, sample
         instance = _scan_agent()
         instance._start_os_scan(True)
         await instance._os_scan_task
-        reply = await instance._os_scan_check(False)
-        assert reply["status"] == "ERROR"
-        assert reply["os_update_scan"]["state"] == "error"
+        signal = instance._os_scan_snapshot()
+        assert signal["state"] == "error"
+        assert signal["refresh_state"] == "failed"
     asyncio.run(scenario())
 
 
