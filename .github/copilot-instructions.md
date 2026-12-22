@@ -12,8 +12,8 @@ trigger: always_on
 ## The main session coordinates; cheap or local workers code
 
 Models and effort come from the fleet policy, `.github/model-policy.json`.
-Interactive sessions use local or free resources first, then fall back to the
-cloud coding ladder defined in the policy. Specialist checklists live in
+Coding, scouting and remediation use local or free resources first, then
+fall back to the cloud coding ladder. Specialist checklists live in
 `.github/agents/`, and step-by-step skill runbooks are registered in
 `.agents/skills.json`.
 
@@ -26,14 +26,16 @@ on. It does not write routine code itself beyond the 5-line exception below.
 ### Free / local resources first; cloud ladder is a fallback (explicit human bypass only)
 
 For every interactive session (in any AI harness) and for
-AppBuilder (AB), fleet rule 1.10 is a **hard pre-cloud gate**: always try free
-/ zero-cost resources first — OpenRouter `:free` (Nemotron priority, for
+AppBuilder (AB), fleet rule 1.10 is a **hard pre-cloud gate for coding,
+scouting and remediation**: always try free / zero-cost resources first —
+OpenRouter `:free` (Nemotron priority, for
 non-sensitive work only), configured private local or remote Ollama GPUs, and
-the private Lab Manager LLM pool — before spending any paid cloud tokens, even
-when they take longer.
+the private Lab Manager LLM pool — before spending paid cloud tokens on those
+tasks, even when they take longer. Preliminary reviewer selection is a local
+setting, not a shared prerequisite for cloud review.
 
 - **Mandatory pre-task check:** Before starting any non-trivial coding,
-  scouting, or review task (beyond trivial 1–2 call lookups or the 5-line
+  scouting, or remediation task (beyond trivial 1–2 call lookups or the 5-line
   coordinator exception below), verify free-tier availability on the current
   host/pool and confirm the free tier runs first.
 - **Sensitive diffs stay private (fleet rule 5.2):** Never send security,
@@ -42,13 +44,12 @@ when they take longer.
   Lab Manager LLM pool or a private Ollama GPU), or keep the task on the
   coordinator / private review path when no private free endpoint fits.
 - **Explicit exits & human bypass only:** Never skip the free tier unless one
-  of these exits holds: (a) the free pass completed cleanly (normal
-  progression to final frontier review); (b) the free pass stalled with no
-  measurable progress on remaining findings; (c) the task class is unsuitable
-  for free/local offloading (below); (d) every eligible free endpoint is
+  of these exits holds: (a) the free pass completed cleanly; (b) the free pass
+  stalled with no measurable progress on remaining findings; (c) the task class
+  is unsuitable for free/local offloading (below); (d) every eligible free endpoint is
   verified offline or exhausted; or (e) a human explicitly instructs a bypass
   for that task (for example, *"Bypass the free models and use `<model>`"*).
-  Naming a cloud model (such as *"use `<model>` to review"*) only selects
+  Naming a cloud coding model (such as *"use `<model>` to code"*) only selects
   which cloud model runs **after** the free pass finishes — it never
   authorizes skipping the free pass.
 - **Strict per-GPU concurrency = 1:** Send at most **1 request at a time** to
@@ -65,13 +66,16 @@ when they take longer.
   evict each other's prefix cache on the single compute slot, and an
   HTTP 500 can orphan work in it, starving every other session's tool
   calls for minutes.
-- **AB parity:** AB enforces the same zero-cost-first workflow
+- **AB parity:** AB coding retains the zero-cost-first workflow
   (`openrouter_free_first` → Lab Manager LLM pool, see `ab/docs/ab.md` and
   `lm/docs/llm.md`) and never bypasses free models to paid cloud unless a
-  human overrides settings in AB; AB climbs to paid cloud only on normal
-  progression (free filter pass approved for final frontier review),
-  free-tier stall (`free_stall_limit`), or when all eligible free endpoints
-  are unavailable/exhausted.
+  human overrides settings in AB; AB coding climbs to paid cloud only on
+  normal progression, free-tier stall (`free_stall_limit`), or when all
+  eligible free endpoints are unavailable/exhausted.
+- **Reviewer settings stay local:** Workstation/user preferences and AB's
+  saved application settings determine whether private/local preliminary
+  reviewers run and which models/endpoints they use. Shared GitHub rules and
+  model policy do not prescribe those reviewers or override AB's saved routing.
 
 - `local-coder`: fully scoped mechanical edits and focused tests.
 - `local-docs`: prose and comments from supplied, verified facts.
@@ -86,17 +90,17 @@ local coding/tool loops, and never pin local models with a long or negative
 `keep_alive`. Keep local inputs small and precise; the number of named files
 alone is not a reason to bypass local after the change is fully scoped.
 
-Do not offload dense new parsing specifications, security, auth, tenant or
-credential work, design/cross-service diagnosis, live operations, or final
-frontier pre-push attestation to local models — **except** that free
-private local/remote GPU or LM-pool pre-review passes run before paid cloud
-frontier review to catch defects at $0 (with non-sensitive diffs also
-eligible for OpenRouter `:free`). The coordinator keeps its duties above and
-the 5-line exception below.
+Do not offload dense new parsing specifications, security/auth/tenant/credential
+implementation, design/cross-service diagnosis, live operations, or final frontier
+pre-push attestation to local models. An optional read-only preliminary review,
+enabled by local preferences or application settings, never substitutes for
+final approval or takes over the coordinator's duties. Sensitive diffs stay
+private. The 5-line exception below is unchanged.
 
-Try suitable free/local models until the pass is clean, progress stalls, or
-every eligible free endpoint is verified unavailable/exhausted. If free/local
-work is unsuitable, unavailable on the current host or pool, or stalled,
+For coding, scouting and remediation, try suitable free/local models until the
+pass is clean, progress stalls, or every eligible free endpoint is verified
+unavailable/exhausted. If free/local work is unsuitable, unavailable on the
+current host or pool, or stalled,
 state the specific reason and check the spend gate before cloud dispatch. Do
 not loop endlessly on a stuck attempt or start services/install models to
 make it work. Run free/local work in the background alongside independent
@@ -210,9 +214,9 @@ local reviews and AB never drift.
 Each panel gets ONE reviewer at a time from the `review` section of
 `.github/model-policy.json`: the cheap model first as a filter, then a
 frontier model of another vendor, whose `Approve` at `0.90` or more normally
-gates the push. Optional local/free preparatory passes have no fixed round
-ceiling while making progress, but never replace the frontier approval. An
-override is not an automated AB approval and does not change AB's review bar,
+gates the push. Private/local preliminary reviewers are selected only through
+local preferences or application settings and never replace frontier approval.
+An override is not an automated AB approval and does not change AB's review bar,
 smoke, CI, or branch protections. When AB's review changes, change it in `ab`
 (`pr_review.py`, `fix_engine.py`), not here.
 
