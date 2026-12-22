@@ -54,6 +54,17 @@ when they take longer.
 - **Strict per-GPU concurrency = 1:** Send at most **1 request at a time** to
   any single Ollama GPU host; overflow parallel non-sensitive work to
   OpenRouter `:free` (Nemotron first) and the Lab Manager LLM pool.
+- **Check the GPU lock before sending work:** Before sending work to any
+  Ollama GPU host (directly or through a proxy), read the advisory lock
+  file `~/.gpu-lock.json`. If it exists, the holder differs from you, and
+  its `heartbeat` is newer than `stale_after_minutes` ago, wait or queue
+  instead of sending — local read-only work is fine meanwhile; re-check
+  every ~2 minutes. A stale heartbeat means the holder died; it is safe
+  to take over. Touch `heartbeat` on each activity while you hold the
+  lock, and delete the file when done. Why: two sessions' large prompts
+  evict each other's prefix cache on the single compute slot, and an
+  HTTP 500 can orphan work in it, starving every other session's tool
+  calls for minutes.
 - **AB parity:** AB enforces the same zero-cost-first workflow
   (`openrouter_free_first` → Lab Manager LLM pool, see `ab/docs/ab.md` and
   `lm/docs/llm.md`) and never bypasses free models to paid cloud unless a
