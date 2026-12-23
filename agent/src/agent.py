@@ -2883,6 +2883,15 @@ class ProxmoxAgent:
                         except Exception as e:
                             result = {"status": "ERROR", "message": str(e)}
 
+                    # Read-only evidence; never start the preflight or a recovery action.
+                    elif cmd_type == "PXMX_SAFETY_EVIDENCE":
+                        result = await pve_cmds.diagnostic_response(
+                            pve_cmds.safety_evidence(), timeout=12, description="safety evidence")
+
+                    elif cmd_type == "PXMX_EVAC_OBSERVATION":
+                        result = await pve_cmds.diagnostic_response(
+                            pve_cmds.evac_observation(), timeout=12, description="evacuation observation")
+
                     # Node maintenance mode.
                     elif cmd_type == "OS_MAINTENANCE":
                         # HA maintenance mode around a hub auto-reboot of a
