@@ -47,10 +47,14 @@ live in the synced skills directory registered in `.agents/skills.json`.
      stops at the first failure. GitHub CI is the backstop, not the first
      place a failure shows up. Install it as a pre-push hook with
      `smoke.sh --install-hook`.
-   - A local AI session (in any harness) also runs the
-     `review` skill before every push to dev or onto a promotion branch, and
-     pushes only when both of AB's review panels approve, except for a live
-     outage (rule 7) or an explicit human override for that change. Before
+   - A local AI session (in any harness) also runs the `review` skill before
+     every push to dev or onto a promotion branch. Normally Panel 1 is
+     skeptical; Panel 2 is state-logic and runs only after Panel 1 passes.
+     Both panels require a frontier `Approve` at 0.90 or more; a cheap or
+     local verdict never passes a panel alone. No verdict is not a pass:
+     retry; if a frontier verdict remains unavailable, queue/stop. Exceptions
+     are a live outage (rule 7) or an
+     explicit human override for that change. Before
      an override, explain the missing approvals and open findings to the
      person; record their permission and the findings in the PR or commit,
      and open a separate issue for each deferred finding. The override does
@@ -162,11 +166,14 @@ live in the synced skills directory registered in `.agents/skills.json`.
 10. **Cloud AI is scarce: free/zero-cost models first, explicit human bypass only, and a daily spend gate.**
     - **Free / zero-cost resources first (hard pre-cloud gate):** Both
       interactive sessions (in any AI harness) and
-      AppBuilder (AB) must always try free / zero-cost resources first —
+      AppBuilder (AB) must try free / zero-cost resources first for coding,
+      scouting and remediation —
       OpenRouter `:free` (Nemotron priority, for non-sensitive diffs only),
       configured private local or remote Ollama GPUs (`local-*` agents,
       `ollama/*`, `llamacpp/*`), and the private Lab Manager LLM pool —
-      before spending any paid cloud tokens, even when they are slower.
+      before spending paid cloud tokens on those tasks, even when slower.
+      Preliminary reviewer selection is a local setting, not a shared
+      prerequisite for cloud review.
     - **Sensitive diffs stay private (rule 5.2):** Never send security,
       auth, tenant, or credential diffs to third-party free endpoints such
       as OpenRouter `:free`. Use only private zero-cost endpoints (the
@@ -174,43 +181,60 @@ live in the synced skills directory registered in `.agents/skills.json`.
       work on the coordinator / private review path when no private free
       endpoint fits.
     - **Mandatory pre-task check & explicit human bypass only:** Before
-      starting any non-trivial coding, scouting, or review task (beyond
+      starting any non-trivial coding, scouting, or remediation task (beyond
       trivial 1–2 call lookups or the 5-line coordinator exception in
       `.github/ai-rules.md`), verify free-tier availability and confirm the
       free tier runs first. Never skip the free tier unless one of these
       explicit exits holds:
-      - the free pass completed cleanly (normal progression to final
-        frontier review);
+      - the free pass completed cleanly;
       - the free pass stalled or stopped making measurable progress on
         remaining findings;
       - the task class is unsuitable for free/local offloading (security,
         auth, tenant, credential, design, or live operations);
       - every eligible free endpoint is verified offline or exhausted; or
       - a human explicitly authorizes a bypass for that task (for example,
-        *"Bypass the free models and use `<model>`"*). Naming a cloud model
-        (such as *"use `<model>` to review"*) only selects which cloud model
+        *"Bypass the free models and use `<model>`"*). Naming a cloud coding
+        model (such as *"use `<model>` to code"*) only selects which cloud model
         runs *after* the free pass finishes — it never authorizes skipping
         the free pass.
-    - **AB parity:** AB enforces the same zero-cost-first workflow
+    - **AB parity:** AB coding retains the zero-cost-first workflow
       (`openrouter_free_first` → Lab Manager LLM pool, see `ab/docs/ab.md`
       and `lm/docs/llm.md`) and never bypasses free models to paid cloud
-      unless a human overrides settings in AB; AB climbs to paid cloud only
-      on normal progression (free filter pass approved for final frontier
-      review), free-tier stall (`free_stall_limit`), or when all eligible
-      free endpoints are unavailable/exhausted.
+      unless a human overrides settings in AB; AB coding climbs to paid cloud
+      on normal progression, free-tier stall (`free_stall_limit`), or when all
+      eligible free endpoints are unavailable/exhausted.
+    - **Reviewer settings stay local:** Workstation/user preferences and AB's
+      saved application settings determine whether private/local preliminary
+      reviewers run and which models/endpoints they use. Shared GitHub rules
+      and model policy do not prescribe those reviewers or override AB's
+      saved routing. Both final frontier approvals at 0.90 or more remain
+      required under the normal push rules.
     - **Per-GPU concurrency = 1:** Send at most one request at a time to
       each Ollama GPU host; overflow any additional parallel work to
       OpenRouter `:free` (Nemotron first, non-sensitive work) and the Lab
       Manager LLM pool. Never hardcode workstation or remote GPU IPs or
       keys in shared repos (rule 3.7).
-    - Local/free review and remediation have no fixed round ceiling while
+    - **Check the GPU lock before sending work:** Before sending work to
+      any Ollama GPU host (directly or through a proxy), read the advisory
+      lock file `~/.gpu-lock.json`. If it exists, the holder differs from
+      you, and its `heartbeat` is newer than `stale_after_minutes` ago,
+      wait or queue instead of sending — local read-only work is fine
+      meanwhile; re-check every ~2 minutes. A stale heartbeat means the
+      holder died; it is safe to take over. Touch `heartbeat` on each
+      activity while you hold the lock, and delete the file when done.
+      Why: two sessions' large prompts evict each other's prefix cache on
+      the single compute slot, and an HTTP 500 can orphan work in it,
+      which starves every other session's tool calls for minutes.
+    - Local/free coding and remediation have no fixed round ceiling while
       making measurable progress; stop when stuck or looping. Paid/cloud
       round limits apply only to cloud-assisted rounds. Local-only rounds
       neither consume nor reset cloud counters; all cloud tokens still
       count toward the spend gate. Final push approval requirements remain.
     - Before using a cloud model or starting a cloud sub-agent, check
       today's spend (`python3 .github/hooks/ai_budget.py status`) and
-      confirm that one of the explicit exits above holds.
+      for coding, scouting and remediation confirm that one of the explicit
+      exits above holds. Preliminary review routing follows local/application
+      settings; the shared cloud review ladder and approval bar are unchanged.
     - The daily gate stops runaway sessions; it is not a budget. At about
       $100 of cloud AI in a local day, the CLI spend gate refuses new cloud
       work (cloud sub-agents, workflows, agent messages and non-interactive
@@ -537,11 +561,10 @@ live in the synced skills directory registered in `.agents/skills.json`.
 1. AB follows every rule above. It also loads this file, the agents in
    `lm/.github/agents/` (matched by `metadata.ab-match`) and the synced
    skills directory.
-2. For its **paid cloud stage** (after free/zero-cost filters approve, stall,
-   or are exhausted per rule 1.10), AB uses only frontier models from its
-   curated list, picked automatically from the configured list. Local Ollama
-   can be selected manually in Settings, while zero-cost routing uses
-   OpenRouter `:free` and the Lab Manager LLM pool.
+2. For its **paid cloud stage**, AB uses only frontier models from its
+   curated list, picked automatically from the configured list. Private/local
+   preliminary reviewers and their routing are controlled by AB's saved
+   settings, not shared GitHub rules. Coding retains rule 1.10's free-first gate.
 3. AB never lowers its 0.90 confidence bar, and never loops on remediation
    when the results haven't changed.
 4. Every AB feature has a config knob. Work submitted through chat goes

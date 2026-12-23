@@ -14,7 +14,7 @@
     ]
   },
   "review": {
-    "_doc": "ADOPTED for local sessions (review skill): each panel prompt goes to ONE reviewer at a time. The cheap ladder model reviews first, as a filter: fix its real findings and re-run it until it approves (or its Reject is shown wrong from the files). Then the frontier model (a different vendor from the code's author) gives the final verdict, and only that verdict gates the push: Approve at pass_confidence or more. A cheap model's high confidence never passes a panel. AB's own panels still use fix_engine's panel allowlist until AB is changed to read this section.",
+    "_doc": "ADOPTED for interactive sessions (review skill): this section defines the shared cloud review ladder, not private/local preliminary reviewer selection. Normally Panel 1 is skeptical; Panel 2 is state-logic and runs only after Panel 1 passes. Each panel prompt goes to ONE cloud reviewer at a time. The cheap ladder model reviews first as a filter; then the frontier model (a different vendor from the code's author) gives the final verdict. Only a frontier Approve at pass_confidence or more passes a panel; a cheap or local verdict never passes a panel alone. No verdict is not a pass: retry; if a frontier verdict remains unavailable, queue/stop. Local preliminary review is optional, subject to user opt-in and an available local worker; this interactive guidance does not change AB's saved settings. See the review skill for outage and human-override exceptions. AB's own panels still use fix_engine's panel allowlist until AB is changed to read this section.",
     "status": "adopted-local",
     "ladder": ["mai-code-2-flash"],
     "pass_confidence": 0.90,
