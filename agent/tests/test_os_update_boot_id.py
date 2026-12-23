@@ -338,7 +338,9 @@ def test_live_status_is_boot_bound_and_reports_marker_failure(monkeypatch):
         assert live["boot_id"] == {"state": "verified", "value": BOOT}
         assert live["reboot_required"] == {
             "state": "unknown", "value": None, "error": "reboot_marker_unavailable"}
-        assert live["maintenance"] == {"state": "not_applicable", "value": None}
+        assert live["maintenance"] == {
+            "state": "unknown", "value": None, "error": "topology_unverified"}
+        assert "pve_cluster" not in reply
     asyncio.run(scenario())
 
 

@@ -3754,7 +3754,8 @@ class ProxmoxAgent:
                     "live_status": _unknown_live_status(signal["scan_id"], "boot_identity_unavailable")}
         maintenance = result.get("maintenance_status")
         if not result.get("pve_cluster"):
-            maintenance_proof = {"state": "not_applicable", "value": None}
+            maintenance_proof = {"state": "unknown", "value": None,
+                                 "error": "topology_unverified"}
         elif (isinstance(maintenance, dict) and maintenance.get("status") == "SUCCESS"
               and maintenance.get("clustered") is True
               and all(type(maintenance.get(key)) is bool for key in
