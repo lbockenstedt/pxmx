@@ -38,10 +38,10 @@ def _load(name):
 _load("cs_guard")
 pve_cmds = _load("pve_cmds")
 
-PVE2_LOCAL = [{"type": "cluster", "name": "lab"},
+PVE2_LOCAL = [{"type": "cluster", "name": "lab", "nodes": 2},
               {"type": "node", "name": "pve1", "local": 0, "online": 1},
               {"type": "node", "name": "pve2", "local": 1, "online": 1}]
-CLUSTER_ROWS = [{"type": "cluster", "name": "lab"},
+CLUSTER_ROWS = [{"type": "cluster", "name": "lab", "nodes": 2},
                 {"type": "node", "name": "pve1", "local": 1, "online": 1},
                 {"type": "node", "name": "pve2", "local": 0, "online": 1}]
 SERVICES = {"vm:100": {"node": "pve2", "state": "started"}}
@@ -66,6 +66,34 @@ def _isolated(monkeypatch, tmp_path):
 def _frames(nodes=None, services=SERVICES, **kw):
     """A fresh two-node HA cluster (master pve1) with the given CRM states."""
     return hf.HAFrames(nodes or ONLINE, services, **kw)
+
+
+def test_diagnostic_response_never_exposes_exception_details(caplog):
+    """A failed diagnostic exposes neither guest data nor provider errors."""
+    async def fail():
+        raise pve_cmds.PveError("secret guest identifier and raw configuration")
+
+    result = asyncio.run(pve_cmds.diagnostic_response(
+        fail(), timeout=1, description="safety evidence"))
+    assert result == {"status": "ERROR", "message": "safety evidence unavailable"}
+    assert "secret guest identifier" not in caplog.text
+    assert "PveError" in caplog.text
+
+
+def test_diagnostic_response_preserves_success_and_reports_timeout():
+    """Successful evidence passes through; timeouts remain explicit errors."""
+    async def success():
+        return {"status": "SUCCESS", "schema": "example"}
+
+    async def timeout():
+        raise asyncio.TimeoutError()
+
+    assert asyncio.run(pve_cmds.diagnostic_response(
+        success(), timeout=1, description="drain recheck")) == {
+            "status": "SUCCESS", "schema": "example"}
+    assert asyncio.run(pve_cmds.diagnostic_response(
+        timeout(), timeout=1, description="drain recheck")) == {
+            "status": "ERROR", "message": "drain recheck timed out"}
 
 
 def _world(monkeypatch, frame, *, queue=None, on_ha=None, rows=None, ha_rc=0, start_rc=0):
@@ -207,6 +235,300 @@ def test_empty_services_are_valid_for_the_os_path_but_not_for_the_overview_or_th
     set_result = _call(pve_cmds.set_ha_node_maintenance("pve1", True))
     assert set_result["status"] == "ERROR" and "HA is not active" in set_result["message"], set_result
     assert _ha_calls(calls) == []
+
+
+def _evidence_world(monkeypatch, *, frames=None, resources=None, config=None, tasks=None, rows=None):
+    """Supply local VM/task data in addition to the existing HA proof fixtures."""
+    calls = _world(monkeypatch, lambda: frames or _frames(), rows=rows)
+    original = pve_cmds._run
+
+    async def run(argv, **kwargs):
+        """Record read-only inventory calls and delegate the other probes."""
+        if argv[0] == "pvesh" and argv[2] in (
+                "/cluster/resources", "/nodes/pve1/qemu/100/config", "/nodes/pve1/tasks"):
+            calls.append(argv)
+            body = {"/cluster/resources": resources if resources is not None else [],
+                    "/nodes/pve1/qemu/100/config": config if config is not None else {},
+                    "/nodes/pve1/tasks": tasks if tasks is not None else []}[argv[2]]
+            return 0, json.dumps(body).encode(), b""
+        return await original(argv, **kwargs)
+
+    monkeypatch.setattr(pve_cmds, "_run", run)
+    return calls
+
+
+def test_safety_evidence_reports_local_blockers_without_mutation(monkeypatch):
+    calls = _evidence_world(
+        monkeypatch, resources=[{"type": "qemu", "node": "pve1", "vmid": 100}],
+        config={"lock": "backup"}, tasks=[{"type": "vzdump", "status": "RUNNING"}])
+    result = asyncio.run(pve_cmds.safety_evidence())
+    assert result["schema"] == "pxmx-safety-evidence-v1"
+    assert result["node"] == "pve1" and result["cluster_members"] == ["pve1", "pve2"]
+    assert result["ha_states"] == ONLINE and result["startup_recovery_verified"] is True
+    assert result["running_guests"] == []
+    assert result["blockers"] == [
+        {"type": "lock", "node": "pve1", "kind": "qemu", "vmid": 100, "lock": "backup"},
+        {"type": "task", "node": "pve1", "task": "vzdump"}]
+    assert result["sampled_at"] > 0 and result["elapsed_seconds"] >= 0
+    assert all(c[0] in ("pvesh", hf.QUEUE_KEY) and
+               (c[0] != "pvesh" or c[1] == "get") for c in calls)
+    assert pve_cmds._drain_task is None and pve_cmds._preflight_task is None
+
+
+def test_safety_evidence_reports_sanitized_historical_config_failure(monkeypatch):
+    _evidence_world(monkeypatch)
+
+    async def run():
+        async def fail():
+            try:
+                raise pve_cmds.MaintenanceConfigReadError("pve2", "qemu", 101012)
+            except pve_cmds.PveError as exc:
+                raise pve_cmds.DrainInventoryError(str(exc)) from exc
+
+        task = asyncio.create_task(fail())
+        await asyncio.wait([task])
+        monkeypatch.setattr(pve_cmds, "_drain_task", task)
+        result = await pve_cmds.safety_evidence()
+        detail = result["drain_failure_detail"]
+        assert result["drain_failed"] is True
+        assert detail == {"state": "failed", "code": "inventory_config_unreadable",
+                          "provenance": "historical", "observed_at": detail["observed_at"],
+                          "guest_kind": "qemu", "owner_scope": "remote"}
+        assert detail["observed_at"] > 0
+        assert "101012" not in json.dumps(detail) and "pve2" not in json.dumps(detail)
+
+    asyncio.run(run())
+
+
+def test_drain_blockers_preserves_sanitized_config_failure_provenance(monkeypatch):
+    async def cluster_view(_node):
+        return "pve1", True, ["pve2"]
+
+    async def pvesh_json(path):
+        if path == "/cluster/resources":
+            return [{"type": "qemu", "node": "pve2", "vmid": 101012}]
+        assert path == "/nodes/pve2/qemu/101012/config"
+        return None
+
+    async def tasks(argv, **kwargs):
+        assert argv[0:2] == ["pvesh", "get"] and argv[2].endswith("/tasks")
+        return 0, b"[]", b""
+
+    async def run():
+        monkeypatch.setattr(pve_cmds, "_cluster_view", cluster_view)
+        monkeypatch.setattr(pve_cmds, "_pvesh_json", pvesh_json)
+        monkeypatch.setattr(pve_cmds, "_run", tasks)
+        task = asyncio.create_task(pve_cmds._drain_blockers("pve1", 101015))
+        await asyncio.wait([task])
+        monkeypatch.setattr(pve_cmds, "_drain_task", task)
+        detail = pve_cmds._drain_failure_detail("pve1")
+        assert detail["code"] == "inventory_config_unreadable"
+        assert detail["owner_scope"] == "remote"
+        assert "101012" not in json.dumps(detail)
+
+    asyncio.run(run())
+
+
+def test_evac_observation_reports_unbound_counts_without_identifiers(monkeypatch):
+    calls = _evidence_world(monkeypatch, tasks=[
+        {"type": "qmigrate", "status": "RUNNING", "id": "101015",
+         "upid": "UPID:pve1:AB:CD:EF:qmigrate:101015:private@pam:"},
+        {"type": "vzdump", "status": "RUNNING"}])
+    result = asyncio.run(pve_cmds.evac_observation())
+    assert result["schema"] == "pxmx-evac-observation-v1"
+    assert result["running_guest_count"] == 0 and result["observed_migration_count"] == 1
+    assert result["task_binding"] == "unbound"
+    assert result["progress"] == result["terminal"] == "unknown"
+    assert result["drain_failure_detail"] == {"state": "unknown"}
+    assert result["reboot_authorized"] is False
+    assert "101015" not in json.dumps(result) and "private" not in json.dumps(result)
+    assert all(c[0] == "pvesh" and c[1] == "get" for c in calls)
+
+
+def test_evac_observation_keeps_an_active_drain_progress_unknown(monkeypatch):
+    _evidence_world(monkeypatch)
+
+    async def run():
+        event = asyncio.Event()
+        task = asyncio.create_task(event.wait())
+        monkeypatch.setattr(pve_cmds, "_drain_task", task)
+        result = await pve_cmds.evac_observation()
+        assert result["drain_failure_detail"] == {"state": "active"}
+        assert result["progress"] == result["terminal"] == "unknown"
+        event.set()
+        await task
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("guests", [None, ["qemu:0"], ["qemu:1", "qemu:1"]])
+def test_evac_observation_rejects_untrusted_guest_inventory(monkeypatch, guests):
+    _evidence_world(monkeypatch)
+
+    async def inventory(_node):
+        return guests
+
+    monkeypatch.setattr(pve_cmds, "running_guests_strict", inventory)
+    with pytest.raises(pve_cmds.PveError):
+        asyncio.run(pve_cmds.evac_observation())
+
+
+@pytest.mark.parametrize("tasks", [
+    {},
+    [{"type": "qmigrate", "status": "RUNNING", "id": "1",
+      "upid": "UPID:other:AB:CD:EF:qmigrate:1:root@pam:"}],
+    [{"type": "qmigrate", "status": "stopped", "id": "1",
+      "upid": "UPID:pve1:AB:CD:EF:qmigrate:1:root@pam:"}],
+    [{"type": "qmigrate", "status": "RUNNING", "id": "01",
+      "upid": "UPID:pve1:AB:CD:EF:qmigrate:1:root@pam:"}],
+    [{"type": "qmigrate", "status": "RUNNING", "id": "2",
+      "upid": "UPID:pve1:AB:CD:EF:qmigrate:1:root@pam:"}],
+    [{"type": "vzmigrate", "status": "RUNNING", "id": "1",
+      "upid": "UPID:pve1:AB:CD:EF:qmigrate:1:root@pam:"}],
+    [{"type": "qmigrate", "status": "RUNNING", "id": "1",
+      "upid": "UPID:pve1:AB:CD:EF:qmigrate:1:root@pam:"}] * 2,
+    [{"type": "vzdump", "status": "RUNNING"}] * 1000,
+])
+def test_evac_observation_rejects_bad_or_incomplete_tasks(monkeypatch, tasks):
+    _evidence_world(monkeypatch, tasks=tasks)
+    with pytest.raises(pve_cmds.PveError):
+        asyncio.run(pve_cmds.evac_observation())
+
+
+def test_safety_evidence_reports_maintenance_and_unknown_ha_state(monkeypatch):
+    frames = _frames({"pve1": "maintenance", "pve2": "online"}, lrm={"pve2": None})
+    _evidence_world(monkeypatch, frames=frames)
+    result = asyncio.run(pve_cmds.safety_evidence())
+    assert result["ha_states"] == {"pve1": "maintenance", "pve2": "unknown"}
+
+
+@pytest.mark.parametrize("bad", ["offline", "resources", "intent", "ha"])
+def test_safety_evidence_fails_closed_on_missing_proof(monkeypatch, bad):
+    rows = (CLUSTER_ROWS[:-1] + [{**CLUSTER_ROWS[-1], "online": 0}]) if bad == "offline" else None
+    calls = _evidence_world(monkeypatch, rows=rows, resources={} if bad == "resources" else None,
+                            frames=_frames(clock=lambda: time.time() - 300) if bad == "ha" else None)
+    if bad == "intent":
+        pve_cmds._maintenance_intent_path().write_text("{")
+    with pytest.raises(pve_cmds.PveError):
+        asyncio.run(pve_cmds.safety_evidence())
+    assert not _ha_calls(calls) and not _qm_starts(calls)
+
+
+def test_safety_evidence_rejects_unverified_standalone(monkeypatch):
+    calls = _evidence_world(monkeypatch, rows=[{"type": "node", "name": "pve1", "local": 1}])
+    with pytest.raises(pve_cmds.PveError, match="standalone topology is unverified"):
+        asyncio.run(pve_cmds.safety_evidence())
+    assert not _ha_calls(calls)
+
+
+@pytest.mark.parametrize("count", [None, 1, 3, True, "2"])
+def test_safety_evidence_rejects_incomplete_membership(monkeypatch, count):
+    rows = [{**CLUSTER_ROWS[0], "nodes": count}, *CLUSTER_ROWS[1:]]
+    _evidence_world(monkeypatch, rows=rows)
+    with pytest.raises(pve_cmds.PveError, match="membership count"):
+        asyncio.run(pve_cmds.safety_evidence())
+
+
+@pytest.mark.parametrize("records, unresolved", [
+    ([], False),
+    ([{"vmid": 100, "kind": "qemu", "ha_phase": "stopped"}], False),
+    ([{"vmid": 100, "kind": "qemu", "ha_phase": "stop_pending"}], True),
+    ([{"vmid": 100, "kind": "qemu"}], True),
+])
+def test_safety_evidence_distinguishes_unresolved_shutdown_records(monkeypatch, records, unresolved):
+    _evidence_world(monkeypatch)
+    if records:
+        pve_cmds._save_shutdown(records)
+    result = asyncio.run(pve_cmds.safety_evidence())
+    assert result["shutdown_pending"] is bool(records)
+    assert result["shutdown_unresolved"] is unresolved
+
+
+def test_safety_evidence_does_not_hide_unresolved_or_malformed_intent(monkeypatch):
+    _evidence_world(monkeypatch)
+    pve_cmds._save_maintenance_intent("pve1", True)
+    assert asyncio.run(pve_cmds.safety_evidence())["maintenance_intent_pending"] is True
+    pve_cmds._maintenance_intent_path().write_text("{")
+    with pytest.raises(pve_cmds.PveError, match="intent unreadable"):
+        asyncio.run(pve_cmds.safety_evidence())
+
+
+def test_safety_evidence_rejects_a_maintenance_state_change(monkeypatch):
+    _evidence_world(monkeypatch)
+    original = pve_cmds._maintenance_blockers
+
+    async def changing(*args, **kwargs):
+        """Simulate a drain beginning during the inventory read."""
+        result = await original(*args, **kwargs)
+        monkeypatch.setattr(pve_cmds, "_drain_abort", True)
+        return result
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", changing)
+    with pytest.raises(pve_cmds.PveError, match="changed during"):
+        asyncio.run(pve_cmds.safety_evidence())
+
+
+@pytest.mark.parametrize("case", ["safe", "legacy", "active-task", "records", "peer", "changed"])
+def test_drain_recheck_requires_fresh_proof_and_preserves_failure(monkeypatch, case):
+    states = {"pve1": "maintenance", "pve2": "maintenance" if case == "peer" else "online"}
+    calls = _evidence_world(monkeypatch, frames=_frames(states))
+    if case == "records":
+        pve_cmds._save_shutdown([{"vmid": 100, "kind": "qemu"}])
+    blockers_calls = []
+
+    async def blockers(node, *, local_only=False, all_active_tasks=False):
+        """Return synthetic active tasks without any guest mutation."""
+        blockers_calls.append((local_only, all_active_tasks))
+        if case == "active-task" and all_active_tasks:
+            return [{"type": "task", "node": node, "task": "qmigrate"}]
+        if case == "changed" and all_active_tasks:
+            monkeypatch.setattr(pve_cmds, "_drain_abort", True)
+        return []
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", blockers)
+
+    async def run():
+        """Keep the original failed task alive throughout the sample."""
+        async def fail():
+            """Produce a typed or legacy failure."""
+            error = pve_cmds.PveError if case == "legacy" else pve_cmds.DrainInventoryError
+            raise error("unreadable inventory")
+
+        task = asyncio.create_task(fail())
+        await asyncio.wait([task])
+        monkeypatch.setattr(pve_cmds, "_drain_task", task)
+        if case == "safe":
+            result = await pve_cmds.drain_recheck()
+            assert result["schema"] == "pxmx-drain-recheck-v1"
+            assert result["node"] == "pve1" and result["ha_states"] == states
+            assert result["reboot_authorized"] is False
+            assert pve_cmds._drain_task is task and pve_cmds._drain_failure()
+            assert await pve_cmds._local_reboot_blocker()
+            assert (False, True) in blockers_calls
+        else:
+            with pytest.raises(pve_cmds.PveError):
+                await pve_cmds.drain_recheck()
+            assert pve_cmds._drain_task is task
+
+    asyncio.run(run())
+    assert not _ha_calls(calls) and not _qm_starts(calls)
+
+
+def test_drain_inventory_read_error_retains_typed_provenance(monkeypatch):
+    async def unreadable(_node):
+        """Fail the inventory read before any guest command."""
+        raise pve_cmds.PveError("cannot read VM config")
+
+    monkeypatch.setattr(pve_cmds, "_maintenance_blockers", unreadable)
+    with pytest.raises(pve_cmds.DrainInventoryError, match="cannot read VM config"):
+        asyncio.run(pve_cmds._drain_blockers("pve1", 100))
+
+
+def test_all_active_tasks_are_included_in_recheck_inventory(monkeypatch):
+    _evidence_world(monkeypatch, tasks=[{"type": "qmigrate", "status": "RUNNING"}])
+    blockers = asyncio.run(pve_cmds._maintenance_blockers(
+        "pve1", local_only=True, all_active_tasks=True))
+    assert blockers == [{"type": "task", "node": "pve1", "task": "qmigrate"}]
 
 
 # ---- enable, direct and all-peer: any peer that is not proven online refuses before ha-manager ----

@@ -22,7 +22,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Coroutine, Dict, List, Optional, Set, Tuple
 
 # Guard helpers that keep mutations limited to sim VMs.
 from .cs_guard import GuardError, assert_sim_vm, is_sim_vm
@@ -36,6 +36,21 @@ FAST_CMD_TIMEOUT = 60
 
 class PveError(Exception):
     """A qm/pct invocation failed."""
+
+
+class DrainInventoryError(PveError):
+    """A read-only drain blocker check failed before the next guest operation."""
+
+
+class MaintenanceConfigReadError(PveError):
+    """A guest configuration could not be read during blocker inventory."""
+
+    def __init__(self, owner: str, kind: str, vmid: int):
+        super().__init__(f"cannot read {kind} {vmid} config for maintenance preflight")
+        self.owner = owner
+        self.kind = kind
+        self.vmid = vmid
+        self.observed_at = time.time()
 
 
 async def _kill_and_reap(proc: "asyncio.subprocess.Process", *,
@@ -1306,7 +1321,8 @@ async def _no_longer_running_locally(node: str, vmid: int, kind: str) -> bool:
 
 async def _cluster_view(expect_node: Optional[str] = None, *,
                         require_online_peers: bool = False,
-                        include_offline_peers: bool = False) -> Tuple[str, bool, List[str]]:
+                        include_offline_peers: bool = False,
+                        require_complete_membership: bool = False) -> Tuple[str, bool, List[str]]:
     """``(local node name, clustered, online peer names)`` from ONE ``/cluster/status`` read.
 
     By default offline peers are filtered out (drain migration only targets online peers). With
@@ -1339,6 +1355,10 @@ async def _cluster_view(expect_node: Optional[str] = None, *,
         clustered = True
     else:
         raise PveError("cluster status is ambiguous; nothing changed")
+    if require_complete_membership and (
+            not clustered or type(clusters[0].get("nodes")) is not int
+            or clusters[0]["nodes"] != len(nodes)):
+        raise PveError("cluster membership count is unavailable or inconsistent")
     peers: List[str] = []
     for r in nodes:
         if r is local[0]:
@@ -1368,7 +1388,8 @@ async def _maintenance_topology() -> Tuple[str, bool, List[str]]:
     return name, clustered, sorted([name] + peers)
 
 
-async def _maintenance_blockers(node: str, *, local_only: bool = False) -> List[Dict[str, Any]]:
+async def _maintenance_blockers(node: str, *, local_only: bool = False,
+                                all_active_tasks: bool = False) -> List[Dict[str, Any]]:
     """Find VM locks and backup or snapshot-deletion tasks on the chosen nodes."""
     _, _, peers = await _cluster_view(node)
     rows = await _pvesh_json("/cluster/resources")
@@ -1395,7 +1416,7 @@ async def _maintenance_blockers(node: str, *, local_only: bool = False) -> List[
         async with limit:
             config = await _pvesh_json(f"/nodes/{owner}/{kind}/{vmid}/config")
         if not isinstance(config, dict):
-            raise PveError(f"cannot read {kind} {vmid} config for maintenance preflight")
+            raise MaintenanceConfigReadError(owner, kind, vmid)
         lock = config.get("lock")
         if lock is None and "lock" not in config:
             return None
@@ -1423,9 +1444,9 @@ async def _maintenance_blockers(node: str, *, local_only: bool = False) -> List[
                     or not isinstance(task.get("status"), str):
                 raise PveError(f"malformed active task on {owner}")
             # The active task list uses "RUNNING"; individual task status uses "running".
-            if task["status"] == "RUNNING" and task["type"] in (
+            if all_active_tasks or (task["status"] == "RUNNING" and task["type"] in (
                 "vzdump", "qmdelsnapshot", "vzdelsnapshot"
-            ):
+            )):
                 found.append({"type": "task", "node": owner, "task": task["type"]})
         return found
 
@@ -1434,6 +1455,153 @@ async def _maintenance_blockers(node: str, *, local_only: bool = False) -> List[
         asyncio.gather(*(active_tasks(owner) for owner in ([node] if local_only else [node, *peers]))),
     )
     return [lock for lock in locks if lock] + [task for group in tasks for task in group]
+
+
+async def diagnostic_response(operation: Coroutine[Any, Any, Dict[str, Any]], *,
+                              timeout: float, description: str) -> Dict[str, Any]:
+    """Return sanitized errors for advisory diagnostic commands."""
+    try:
+        return await asyncio.wait_for(operation, timeout=timeout)
+    except asyncio.TimeoutError:
+        return {"status": "ERROR", "message": f"{description} timed out"}
+    except Exception as exc:
+        logger.warning("%s failed (%s)", description, type(exc).__name__)
+        return {"status": "ERROR", "message": f"{description} unavailable"}
+
+
+async def safety_evidence() -> Dict[str, Any]:
+    """Sample read-only local evidence; callers must combine it with every peer's evidence."""
+    started = time.monotonic()
+    sampled_at = time.time()
+    node, clustered, members = await _maintenance_topology()
+    if not clustered:
+        raise PveError("standalone topology is unverified")
+    _, _, peers = await _cluster_view(
+        node, require_online_peers=True, require_complete_membership=True)
+    if sorted([node, *peers]) != members:
+        raise PveError("cluster membership changed during safety check")
+
+    async def local_flags() -> Dict[str, Any]:
+        """Read the same durable and in-memory maintenance state used by the guards."""
+        records = await asyncio.to_thread(_load_shutdown)
+        return {
+            "maintenance_intent_pending": await asyncio.to_thread(_load_maintenance_intent, node),
+            "startup_recovery_verified": _ha_boot_verified if clustered else None,
+            "maintenance_busy": _maintenance_mutating,
+            "draining": _drain_active(),
+            "drain_failed": bool(_drain_failure() or _drain_abort or _drain_was_aborted()),
+            "drain_failure_detail": _drain_failure_detail(node),
+            "shutdown_pending": bool(records),
+            "shutdown_unresolved": any(record.get("ha_phase") != "stopped" for record in records),
+            "preflight_active": bool(_preflight_starting or
+                                     (_preflight_task is not None and not _preflight_task.done())),
+        }
+
+    before = await local_flags()
+    blockers = await _maintenance_blockers(node, local_only=True)
+    guests = await running_guests_strict(node)
+    if guests is None:
+        raise PveError(f"could not list the guests on {node}")
+    ha_states = (await _ha_state(node))[0]["node_status"] if clustered else None
+    if clustered and set(ha_states) != set(members):
+        raise PveError("HA states do not cover the cluster membership")
+    if await _maintenance_topology() != (node, clustered, members):
+        raise PveError("cluster membership changed during safety check")
+    _, _, peers = await _cluster_view(
+        node, require_online_peers=True, require_complete_membership=True)
+    if sorted([node, *peers]) != members:
+        raise PveError("cluster membership changed during safety check")
+    after = await local_flags()
+    if before != after:
+        raise PveError("maintenance state changed during safety check")
+    return {"status": "SUCCESS", "schema": "pxmx-safety-evidence-v1", "node": node,
+            "clustered": clustered, "cluster_members": members, "ha_states": ha_states,
+            **after, "running_guests": guests, "blockers": blockers,
+            "sampled_at": sampled_at, "elapsed_seconds": time.monotonic() - started}
+
+
+async def evac_observation() -> Dict[str, Any]:
+    """Observe local guest and migration counts without attributing them to a drain."""
+    started = time.monotonic()
+    sampled_at = time.time()
+    node, clustered, members = await _maintenance_topology()
+    guests = await running_guests_strict(node)
+    if (guests is None or len(guests) >= 1000 or len(set(guests)) != len(guests)
+            or any(re.fullmatch(r"(?:qemu|lxc):[1-9][0-9]{0,8}", guest) is None
+                   for guest in guests)):
+        raise PveError("local guest inventory is unavailable or ambiguous")
+    rc, out, _ = await _run(
+        ["pvesh", "get", f"/nodes/{node}/tasks", "--source", "active",
+         "--limit", "1000", "--output-format", "json"], check=False, timeout=30)
+    if rc != 0:
+        raise PveError("local active tasks are unavailable")
+    try:
+        tasks = json.loads(out)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise PveError("local active tasks are malformed") from exc
+    if not isinstance(tasks, list) or len(tasks) >= 1000:
+        raise PveError("local active tasks are malformed or truncated")
+    migrations = set()
+    for task in tasks:
+        if (not isinstance(task, dict) or not isinstance(task.get("type"), str)
+                or not isinstance(task.get("status"), str)):
+            raise PveError("local active task is malformed")
+        if task["type"] not in ("qmigrate", "vzmigrate"):
+            continue
+        upid = task.get("upid")
+        guest_id = task.get("id")
+        upid_pattern = (rf"UPID:{re.escape(node)}:[0-9A-Fa-f]+:[0-9A-Fa-f]+:"
+                        rf"[0-9A-Fa-f]+:{task['type']}:([1-9][0-9]{{0,8}}):[^:\s]+:")
+        match = re.fullmatch(upid_pattern, upid) if isinstance(upid, str) and len(upid) <= 512 else None
+        if (task["status"] != "RUNNING" or not isinstance(upid, str)
+                or not isinstance(guest_id, str) or match is None
+                or match.group(1) != guest_id or upid in migrations):
+            raise PveError("local migration task is malformed or ambiguous")
+        migrations.add(upid)
+    if await _maintenance_topology() != (node, clustered, members):
+        raise PveError("cluster membership changed during evacuation observation")
+    return {"status": "SUCCESS", "schema": "pxmx-evac-observation-v1",
+            "node": node, "sampled_at": sampled_at, "elapsed_seconds": time.monotonic() - started,
+            "running_guest_count": len(guests), "observed_migration_count": len(migrations),
+            "task_binding": "unbound", "progress": "unknown", "terminal": "unknown",
+            "drain_failure_detail": _drain_failure_detail(node), "reboot_authorized": False}
+
+
+async def drain_recheck() -> Dict[str, Any]:
+    """Recheck a proven read-only drain failure without changing the failure or recovery records."""
+    started = time.monotonic()
+    sampled_at = time.time()
+    task = _drain_task
+    if (task is None or not task.done() or task.cancelled()
+            or not isinstance(task.exception(), DrainInventoryError)):
+        raise PveError("drain failure provenance is absent or not recheckable")
+    before = await safety_evidence()
+    node, members = before["node"], before["cluster_members"]
+    if await _maintenance_blockers(node, all_active_tasks=True):
+        raise PveError("cluster locks or active tasks remain")
+    after = await safety_evidence()
+    states = after["ha_states"]
+    if (_drain_task is not task or _drain_abort or _maintenance_mutating
+            or after["node"] != node or after["cluster_members"] != members
+            or before["ha_states"] != states
+            or before["maintenance_intent_pending"] != after["maintenance_intent_pending"]):
+        raise PveError("drain, topology or maintenance state changed during recheck")
+    if (not isinstance(states, dict) or states.get(node) != "maintenance"
+            or any(states.get(peer) != "online" for peer in members if peer != node)):
+        raise PveError("target maintenance or peer online state is not verified")
+    if any(sample["shutdown_pending"] for sample in (before, after)):
+        raise PveError("shutdown recovery records require reconciliation")
+    if any(sample["running_guests"] for sample in (before, after)):
+        raise PveError("guests are still running on the target")
+    if (any(sample[field] for sample in (before, after) for field in (
+            "maintenance_busy", "draining", "preflight_active", "blockers"))
+            or any(sample["startup_recovery_verified"] is not True for sample in (before, after))):
+        raise PveError("maintenance work, blockers or startup recovery are unresolved")
+    return {"status": "SUCCESS", "schema": "pxmx-drain-recheck-v1", "node": node,
+            "cluster_members": members, "ha_states": states,
+            "maintenance_intent_pending": after["maintenance_intent_pending"],
+            "reboot_authorized": False,
+            "sampled_at": sampled_at, "elapsed_seconds": time.monotonic() - started}
 
 
 # HA service states that mean HA itself is moving a guest off its node.
@@ -1456,7 +1624,11 @@ async def _drain_blockers(node: str, target: int) -> List[Dict[str, Any]]:
     is read only when a migrate lock needs proof, and at most once per call."""
     ha = None  # fresh HA manager status, read lazily
     kept = []
-    for item in await _maintenance_blockers(node):
+    try:
+        blockers = await _maintenance_blockers(node)
+    except PveError as exc:
+        raise DrainInventoryError(str(exc)) from exc
+    for item in blockers:
         if item.get("vmid") == target:
             kept.append(item)  # never exempt the guest the drain is about to act on
             continue
@@ -1902,6 +2074,29 @@ def _drain_failure() -> Optional[str]:
     if exc is None or isinstance(exc, _DrainAborted):
         return None
     return f"{type(exc).__name__}: {exc}"
+
+
+def _drain_failure_detail(node: str) -> Dict[str, Any]:
+    """Return sanitized historical failure evidence, never a clearance verdict."""
+    task = _drain_task
+    if task is None or task.cancelled():
+        return {"state": "unknown"}
+    if not task.done():
+        return {"state": "active"}
+    if _drain_abort:
+        return {"state": "aborted"}
+    exc = task.exception()
+    if exc is None:
+        return {"state": "completed"}
+    if isinstance(exc, _DrainAborted):
+        return {"state": "aborted"}
+    cause = exc.__cause__ if isinstance(exc, DrainInventoryError) else None
+    if isinstance(cause, MaintenanceConfigReadError):
+        return {"state": "failed", "code": "inventory_config_unreadable",
+                "provenance": "historical", "observed_at": cause.observed_at,
+                "guest_kind": cause.kind,
+                "owner_scope": "local" if cause.owner == node else "remote"}
+    return {"state": "failed", "code": "unclassified", "provenance": "historical"}
 
 
 def _drain_was_aborted() -> bool:
