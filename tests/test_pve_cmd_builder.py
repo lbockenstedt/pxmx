@@ -485,7 +485,7 @@ def test_get_node_stats_agent_unreachable_returns_error_shape():
     cp = _FakeCP({"a": {"cluster_name": "c", "nodes": ["n1"]}}, {"a": None})
     sp = ProxmoxSpoke("px-1", {}, control_plane=cp)
     res = _run(sp.handle_command("GET_NODE_STATS", {"agent_id": "a"}))
-    assert res == {"nodes": [], "error": "agent unreachable"}
+    assert res == {"status": "ERROR", "message": "agent unreachable"}
 
 
 def test_get_node_stats_aggregate_fallback_uses_run_command():
