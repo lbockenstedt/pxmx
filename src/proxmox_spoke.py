@@ -13,6 +13,7 @@ the canonical VM identity key.
 import asyncio
 import json
 import logging
+import shlex
 from typing import Any, Dict, List, Optional, Tuple
 
 # Import BaseSpoke from the flat deploy layout, or from the repo layout in development.
@@ -85,6 +86,21 @@ def _vm_destroy_cmd(vmid, kind: str) -> str:
         return fn(vmid, kind)
     # Otherwise build the same command string here.
     return f"{'pct' if kind == 'lxc' else 'qm'} destroy {int(vmid)} --purge"
+
+
+def _recover_snapshot_cmd(vmid: Any, kind: str, name: str) -> str:
+    """``unlock`` then force-delete a stuck snapshot, preferring the shared
+    builder. Same independent-deployment caveat as ``_vm_destroy_cmd``: fall
+    back to building the string here when the installed ``pve_cmd_builder``
+    predates ``unlock_and_force_delete_cmd``. Identical output either way."""
+    fn = getattr(pve_cmd_builder, "unlock_and_force_delete_cmd", None)
+    if callable(fn):
+        return fn(vmid, kind, name)
+    bin_ = "pct" if kind == "lxc" else "qm"
+    # qm delsnapshot has --force; pct delsnapshot does not — keep LXC plain.
+    force = "" if kind == "lxc" else " --force"
+    return (f"{bin_} unlock {int(vmid)} 2>/dev/null || true; "
+            f"{bin_} delsnapshot {int(vmid)} {shlex.quote(name)}{force}")
 
 
 def _norm_mac(raw: str) -> str:
@@ -1377,8 +1393,41 @@ class ProxmoxSpoke(BaseSpoke):
                                 timeout=300.0)
                 if not pve_cmd_builder.runner_ok(r):
                     raise pve_cmd_builder.PveCmdError(pve_cmd_builder.runner_err(r))
+                # A delete can exit 0 yet leave the snapshot behind (a locked
+                # guest, a half-finished task). Re-list and report whether it is
+                # actually gone, so the hub can schedule a recovery instead of
+                # believing a false success.
+                deleted = True
+                if node:
+                    lr = await _send(pve_cmd_builder.list_snapshots_cmd(node, vid, kind),
+                                     timeout=30.0)
+                    if pve_cmd_builder.runner_ok(lr):
+                        deleted = snapshot_name not in {
+                            str(s.get("name"))
+                            for s in pve_cmd_builder.parse_snapshots(lr)}
                 return {"ok": True, "vmid": vid, "action": act, "kind": kind,
-                        "snapshot": snapshot_name}
+                        "snapshot": snapshot_name, "deleted": deleted}
+            # Recovery for a delete that did not stick: unlock the guest, then
+            # force the delete. LOCAL qm/pct — the hub routes this to the agent
+            # on the VM's own node, where the guest is visible.
+            if act == "recover_snapshot":
+                if not snapshot_name:
+                    raise pve_cmd_builder.PveCmdError(
+                        "recover_snapshot: snapshot_name is required")
+                r = await _send(_recover_snapshot_cmd(vid, kind, snapshot_name),
+                                timeout=300.0)
+                if not pve_cmd_builder.runner_ok(r):
+                    raise pve_cmd_builder.PveCmdError(pve_cmd_builder.runner_err(r))
+                deleted = True
+                if node:
+                    lr = await _send(pve_cmd_builder.list_snapshots_cmd(node, vid, kind),
+                                     timeout=30.0)
+                    if pve_cmd_builder.runner_ok(lr):
+                        deleted = snapshot_name not in {
+                            str(s.get("name"))
+                            for s in pve_cmd_builder.parse_snapshots(lr)}
+                return {"ok": True, "vmid": vid, "action": act, "kind": kind,
+                        "snapshot": snapshot_name, "deleted": deleted}
             if act in ("reboot", "restart"):
                 # Foreground (qm reset is a fast hardware reset) + rc check, so a
                 # failed reset (e.g. VM not running) surfaces as an error instead
