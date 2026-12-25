@@ -36,6 +36,9 @@ live in the synced skills directory registered in `.agents/skills.json`.
      every push (`git pull --rebase --autostash`).
    - Commit only your own changes; never sweep up someone else's edits.
    - Don't change the working directory unless asked.
+   - Close task-owned command sessions when finished. Remove completed
+     temporary command resources with the confirmation required by rule 1.2;
+     never interrupt another session or still-needed work.
 4. **Fix the class, not the instance.** After fixing a bug, search the whole
    fleet for the same pattern and fix every copy. The other copies go in
    their own change (rule 8), not into a change that is under review. When
