@@ -393,7 +393,7 @@ def check_updates(refresh: bool = True) -> Dict[str, Any]:
         return {"status": "ERROR", "eligible": True, "flavor": cap["flavor"],
                 "message": f"listing upgradable packages failed: {exc}",
                 "packages": [], "count": 0, "reboot_required": _reboot_required(),
-                "warnings": warnings, "apply_blocker": apply_blocker or "package listing failed",
+                "warnings": warnings, "apply_blocker": apply_blocker,
                 "helper_needs_upgrade": helper_needs_upgrade,
                 "features": features if blocker else [f for f in features if f != "fix_access"]}
     # Count security updates and return the full result plus the CVE inventory.
