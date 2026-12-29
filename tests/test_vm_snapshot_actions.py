@@ -76,6 +76,7 @@ def test_recover_snapshot_needs_a_name():
     assert res["status"] == "ERROR" and "snapshot_name" in res["message"]
 
 
+
 def test_snapshot_uses_cluster_api_on_vm_node():
     # The agent handling the VM may run on another cluster node, where a
     # plain `qm snapshot` can't see the VM (nodes/<other>/qemu-server/N.conf).
@@ -88,3 +89,4 @@ def test_snapshot_uses_cluster_api_on_vm_node():
 def test_delete_snapshot_needs_a_name():
     res = _act(_CP(_AGENTS), action="delete_snapshot")
     assert res["status"] == "ERROR" and "snapshot_name" in res["message"]
+
