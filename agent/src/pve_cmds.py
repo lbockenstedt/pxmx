@@ -2084,7 +2084,7 @@ def _maybe_enabled(node: str, message: str) -> Dict[str, Any]:
     """ERROR for an enable whose ha-manager call was sent but whose outcome is not clean.
     An error code does not prove "no effect", so the host may already be in HA maintenance;
     the marker tells the caller to stop and reconcile rather than attempt cleanup."""
-    return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": True, "message": message}
+    return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": True, "maintenance": True, "message": message}
 
 
 async def node_maintenance(action: str) -> Dict[str, Any]:
@@ -2109,7 +2109,7 @@ async def node_maintenance(action: str) -> Dict[str, Any]:
                 # Post-dispatch failures already return _maybe_enabled; an escaping enable
                 # failure therefore precedes the HA send, even if its message says timeout.
                 logger.warning("Maintenance enable refused before HA dispatch: %s", exc)
-                result = {"status": "ERROR", "maintenance_maybe_enabled": False,
+                result = {"status": "ERROR", "maintenance_maybe_enabled": False, "maintenance": False,
                           "message": str(exc)}
         finally:
             _maintenance_mutating = False
@@ -2117,6 +2117,7 @@ async def node_maintenance(action: str) -> Dict[str, Any]:
     result["maintenance_safety_v2"] = True
     if (action == "enable" or action.startswith("enable-preflight:")) and result.get("status") != "SUCCESS":
         result.setdefault("maintenance_maybe_enabled", False)
+        result.setdefault("maintenance", False)
     return result
 
 
@@ -2445,7 +2446,7 @@ async def set_ha_node_maintenance(node: Any, enable: Any) -> Dict[str, Any]:
             maintained = ms["node_status"].get(node) == "maintenance"
             if maintained and not saved:
                 # Maintenance this agent never recorded may be external; adopting it would skip owned recovery.
-                return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": False,
+                return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": False, "maintenance": False,
                         "message": f"{node} is already maintained without tracked ownership; "
                                    "run verified disable first"}
             if saved and not maintained:
