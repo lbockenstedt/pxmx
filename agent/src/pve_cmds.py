@@ -2084,6 +2084,9 @@ def _maybe_enabled(node: str, message: str) -> Dict[str, Any]:
     """ERROR for an enable whose ha-manager call was sent but whose outcome is not clean.
     An error code does not prove "no effect", so the host may already be in HA maintenance;
     the marker tells the caller to stop and reconcile rather than attempt cleanup."""
+    # ``maintenance`` mirrors ``maintenance_maybe_enabled`` to normalise the error-dict shape:
+    # both always carry the same boolean so callers can rely on a consistent schema. The
+    # semantic distinction (definitive vs uncertain) lives in the key name itself.
     return {"status": "ERROR", "node": node, "maintenance_maybe_enabled": True, "maintenance": True, "message": message}
 
 
