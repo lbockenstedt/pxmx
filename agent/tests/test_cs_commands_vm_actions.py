@@ -38,13 +38,26 @@ def test_reboot_vm_reaches_pve_cmds(monkeypatch):
         calls.append(vmid)
         return {"vmid": vmid}
 
-    monkeypatch.setattr(cs_commands.pve_cmds, "reboot_vm", _reboot)
+    # Resolve pve_cmds from sys.modules rather than assuming it is already an
+    # attribute on cs_commands.  If cs_commands uses a lazy import or the module
+    # hasn't been imported yet at monkeypatch time, the attribute lookup would
+    # fail before the assertion can run.  Fall back to importing it explicitly.
+    pve_mod = getattr(cs_commands, "pve_cmds", None) or sys.modules.get("pxmx_agent_src_vm.pve_cmds")
+    if pve_mod is None:
+        import importlib
+        pve_mod = importlib.import_module("pxmx_agent_src_vm.pve_cmds")
+    monkeypatch.setattr(pve_mod, "reboot_vm", _reboot)
     resp = asyncio.run(cs_commands.handle_cs_command(_FakeAgent(), "reboot_vm", {"vmid": 105}))
     assert resp["status"] == "SUCCESS", resp
     assert calls == [105]
 
 
 def test_reclone_clear_reaches_usb_provision(monkeypatch):
-    monkeypatch.setattr(cs_commands.usb_provision, "clear_reclone_state", lambda: True)
+    # Resolve usb_provision the same way as pve_cmds above.
+    usb_mod = getattr(cs_commands, "usb_provision", None) or sys.modules.get("pxmx_agent_src_vm.usb_provision")
+    if usb_mod is None:
+        import importlib
+        usb_mod = importlib.import_module("pxmx_agent_src_vm.usb_provision")
+    monkeypatch.setattr(usb_mod, "clear_reclone_state", lambda: True)
     resp = asyncio.run(cs_commands.handle_cs_command(_FakeAgent(), "proxmox_reclone_clear", {}))
     assert resp["cleared"] is True, resp
